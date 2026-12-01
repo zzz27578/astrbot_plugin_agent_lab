@@ -9,7 +9,7 @@ import {
   isEmbeddedBridge,
   requestResize,
   setAuthToken,
-} from "./api.js?v=1.0.0-r2";
+} from "./api.js?v=1.1.0";
 
 const POLL_INTERVAL_MS = 10000;
 
@@ -155,8 +155,11 @@ class AgentLabUIStore {
     this.health = null;
 
     this.state = {
-      version: "1.0.0",
+      version: "1.1.0",
       preview_mode: false,
+      default_guidance_prompt: "",
+      project_usage: {},
+      session_usage: {},
       projects: [],
       tasks: [],
       profiles: [],
@@ -378,8 +381,11 @@ class AgentLabUIStore {
         : { total_projects: projects.length, total_tasks: tasks.length, total_bytes: 0, projects: [] };
 
     return {
-      version: String(s.version || "1.0.0"),
+      version: String(s.version || "1.1.0"),
       preview_mode: Boolean(s.preview_mode),
+      default_guidance_prompt: String(s.default_guidance_prompt || ""),
+      project_usage: s.project_usage && typeof s.project_usage === "object" ? s.project_usage : {},
+      session_usage: s.session_usage && typeof s.session_usage === "object" ? s.session_usage : {},
       projects,
       tasks,
       profiles,
@@ -653,18 +659,16 @@ class AgentLabUIStore {
     return detail;
   }
 
-  async createProject({ title, category = "通用", profile_id = "", source_umo = "", platform_id = "" }) {
-    const res = await this.workspaceAction(
-      "create_project",
-      {
-        title,
-        category,
-        profile_id,
-        source_umo,
-        platform_id,
-      },
-      { refresh: false }
-    );
+  async createProject({ title, category = "通用", profile_id = "", source_umo = "", platform_id = "", workspace_dir = "" }) {
+    const payload = {
+      title,
+      category,
+      profile_id,
+      source_umo,
+      platform_id,
+    };
+    if (workspace_dir) payload.workspace_dir = workspace_dir;
+    const res = await this.workspaceAction("create_project", payload, { refresh: false });
     const proj = res?.project || (res?.project_id ? res : null);
     if (proj?.project_id) {
       this._upsertProject(proj);
@@ -795,6 +799,52 @@ class AgentLabUIStore {
     return this.workspaceAction("update_budget", {
       task_id: taskId,
       budget,
+    });
+  }
+
+  async deleteTask(taskId, { forceStop = false } = {}) {
+    this.clearDirty("task-inputs");
+    const res = await apiPost("/api/v1/workspace", {
+      action: "delete_task",
+      task_id: taskId,
+      force_stop: Boolean(forceStop),
+    });
+    this._mutationSeq += 1;
+    this.taskDetails.delete(taskId);
+    if (this.selectedTaskId === taskId) {
+      this.selectedTaskId = "";
+    }
+    await this.refreshAll();
+    return res;
+  }
+
+  async deleteProject(projectId, { forceStop = false } = {}) {
+    this.clearDirty("project-settings");
+    this.clearDirty("summary");
+    this.clearDirty("task-inputs");
+    const projectTasks = this.getTasksForProject(projectId);
+    const res = await apiPost("/api/v1/workspace", {
+      action: "delete_project",
+      project_id: projectId,
+      force_stop: Boolean(forceStop),
+    });
+    this._mutationSeq += 1;
+    for (const t of projectTasks) {
+      this.taskDetails.delete(t.task_id);
+    }
+    if (this.selectedProjectId === projectId) {
+      this.selectedProjectId = "";
+      this.selectedTaskId = "";
+    }
+    this.expandedProjects.delete(projectId);
+    await this.refreshAll();
+    return res;
+  }
+
+  async previewSystemPrompt(payload = {}) {
+    return apiPost("/api/v1/workspace", {
+      action: "preview_system_prompt",
+      ...(payload || {}),
     });
   }
 

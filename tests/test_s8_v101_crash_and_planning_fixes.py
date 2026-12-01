@@ -91,9 +91,11 @@ def test_sensitive_grep_globs_and_shell_wildcards_require_review(lab_env):
         assert _assess(lab_env, task, "astrbot_grep_tool",
                        {"path": ".", "pattern": "needle", "glob": "*.py"})[0] == "allow"
     for name in (".env.production", ".ssh/config", ".aws/config", "db.credentials.json",
-                 "app-secret.txt", "id_rsa.backup", "id_ed25519-old", "tls.key"):
+                 "app-secret.json", "id_rsa.backup", "id_ed25519-old", "tls.key"):
         assert is_sensitive_path(name), name
     assert not is_sensitive_path("src/service.py")
+    assert not is_sensitive_path("app-secret.txt")
+    assert not is_sensitive_path("_conf_schema.json")
 
 
 def test_python_grep_never_opens_sensitive_files(lab_env, monkeypatch):
@@ -102,8 +104,8 @@ def test_python_grep_never_opens_sensitive_files(lab_env, monkeypatch):
 
     sensitive = [
         ".env", ".env.local", ".ssh/config", ".aws/config", "secrets.key",
-        "server.pem", "bundle.p12", "bundle.pfx", "service-credentials.txt",
-        "app-secret.txt", "id_rsa.backup", "id_ed25519", "id_ecdsa",
+        "server.pem", "bundle.p12", "bundle.pfx", "service-credentials.json",
+        "app-secret.yaml", "id_rsa.backup", "id_ed25519", "id_ecdsa",
         ".git-credentials", ".npmrc", ".pypirc",
     ]
     for name in sensitive:
@@ -111,6 +113,7 @@ def test_python_grep_never_opens_sensitive_files(lab_env, monkeypatch):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("needle PRIVATE_SENTINEL", encoding="utf-8")
     (lab_env.workspace / "ordinary.txt").write_text("needle PUBLIC_SENTINEL", encoding="utf-8")
+    (lab_env.workspace / "ordinary.json").write_text('{"needle": "PUBLIC_SENTINEL"}', encoding="utf-8")
     opened = []
     original_open = Path.open
 
@@ -120,12 +123,12 @@ def test_python_grep_never_opens_sensitive_files(lab_env, monkeypatch):
         return original_open(file, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", checked_open)
-    for glob in ("", "*", "*.txt", "*.key", "*secret*"):
+    for glob in ("", "*", "*.txt", "*.json", "*.key", "*secret*"):
         text, error = _python_local_grep(
             {"pattern": "needle", "glob": glob, "-C": 1}, lab_env.workspace
         )
         assert error is False and "PRIVATE_SENTINEL" not in text
-        if glob in ("", "*", "*.txt"):
+        if glob in ("", "*", "*.txt", "*.json"):
             assert "PUBLIC_SENTINEL" in text
     assert opened
     for name in sensitive:
@@ -158,7 +161,9 @@ def test_grep_custom_cwd_denied_before_validation_or_execution(lab_env, monkeypa
             asyncio.run(lab_env.engine.bridge.invoke_tool(
                 None, tool, args, task.task_id, approved_override=override
             ))
-    assert invoked == [] and lab_env.store.latest_journal_by_call(task.umo, task.task_id) == []
+    journal = lab_env.store.latest_journal_by_call(task.umo, task.task_id)
+    assert invoked == []
+    assert len(journal) == 2 and all(j["status"] == "denied" and (j.get("tool") or j.get("tool_name")) == "astrbot_grep_tool" for j in journal)
 
 
 def test_grep_large_dir_and_node_modules_guarded(lab_env, monkeypatch):
@@ -324,7 +329,7 @@ def test_wake_message_exposes_effective_roots_and_cwd(lab_env):
     payload = json.loads(message.split("]\n", 1)[1])
     assert metric["mode"] == "full"
     assert payload["authorized_roots"] == execution_roots(task) == [str(lab_env.workspace.resolve())]
-    assert payload["session_workspace_root"] == str(lab_env.workspace)
+    assert "session_workspace_root" not in payload
     assert payload["execution_cwd"] == str(lab_env.workspace)
     assert payload["candidate_scope_roots"] == [candidate]
     assert candidate not in payload["authorized_roots"]
@@ -353,14 +358,14 @@ def test_start_task_scope_roots_zero_trust_and_submit_plan_pending_roots(lab_env
         "test:FriendMessage:scope", "zero trust", scope_roots=[" " + target + " ", target, ""], brief="background"
     ))
     assert task.scope_roots == [os.path.normpath(target)]
-    assert task.authorized_scope_roots == [] and task.execution_settings.roots == []
-    assert task.brief == "background" and execution_roots(task) == []
+    assert task.authorized_scope_roots == [os.path.normpath(target)] and task.execution_settings.roots == []
+    assert task.brief == "background" and execution_roots(task) == [str(Path(target).resolve())]
     result = asyncio.run(engine.submit_plan(task.task_id, ["inspect", "implement"], scope_roots=[extra]))
     assert result["ok"] is True and result["needs_approval"] is True
     pending = store.find_task_by_id(task.task_id)
-    assert pending.authorized_scope_roots == []
+    assert pending.authorized_scope_roots == [os.path.normpath(target)]
     assert pending.status == "paused" and pending.wait_reason == "need_plan_approval"
-    assert target in pending.pending_approvals()[0].reason and extra in pending.pending_approvals()[0].reason
+    assert extra in pending.pending_approvals()[0].reason
     approved = asyncio.run(engine.resolve_approval(task.task_id, "approved"))
     assert approved["ok"] is True
     assert store.find_task_by_id(task.task_id).authorized_scope_roots == [target, extra]
@@ -368,7 +373,7 @@ def test_start_task_scope_roots_zero_trust_and_submit_plan_pending_roots(lab_env
     project = store.save_project({"title": "existing roots", "execution_settings": {"roots": [str(lab_env.workspace)]}})
     task2 = asyncio.run(engine.start_task("test:FriendMessage:scope2", "retain roots", project_id=project.project_id, scope_roots=[target]))
     assert task2.scope_roots == [str(lab_env.workspace), target]
-    assert task2.authorized_scope_roots == [str(lab_env.workspace)]
+    assert task2.authorized_scope_roots == [str(lab_env.workspace), target]
     # Simulate a persisted plan containing only its new scope: both older sources must survive approval.
     historical = str(lab_env.tmp_path / "previously_authorized")
     task2.authorized_scope_roots = [historical]
@@ -382,7 +387,7 @@ def test_start_task_scope_roots_zero_trust_and_submit_plan_pending_roots(lab_env
     routine = asyncio.run(engine.submit_plan(task2.task_id, ["implement", "verify"]))
     assert routine["needs_approval"] is False
 
-    # Verify both public start entrypoints forward candidates and brief without granting authority.
+    # Verify both public start entrypoints forward and pre-authorize passed scope_roots and brief.
     plugin = plugin_main.AgentLabPlugin.__new__(plugin_main.AgentLabPlugin)
     plugin.store, plugin.engine = store, engine
     monkeypatch.setattr(plugin, "_require_access", lambda _event: None)
@@ -392,12 +397,12 @@ def test_start_task_scope_roots_zero_trust_and_submit_plan_pending_roots(lab_env
     )))
     assert public["ok"] is True
     forwarded = store.find_task_by_id(public["task_id"])
-    assert forwarded.scope_roots == [target, extra] and forwarded.authorized_scope_roots == []
+    assert forwarded.scope_roots == [target, extra] and forwarded.authorized_scope_roots == [target, extra]
     assert forwarded.brief == "public brief"
     ctrl = WebUIController(store, engine, context=None, config={}, preview_mode=True)
     web = asyncio.run(ctrl.handle_workspace({"action": "start_task", "goal": "web start", "scope_roots": [extra], "brief": "web brief"}))
     assert web["ok"] is True
-    assert web["task"]["scope_roots"] == [extra] and web["task"]["authorized_scope_roots"] == []
+    assert web["task"]["scope_roots"] == [extra] and web["task"]["authorized_scope_roots"] == [extra]
     assert web["task"]["brief"] == "web brief"
 
 
@@ -479,19 +484,25 @@ def test_recover_on_startup_reconciles_usage_and_send_dm_logs_warning(lab_env, m
     restarted = TaskEngine(store, context=lab_env.ctx)
     assert restarted.recover_on_startup() == {"unknown_marked": 1, "paused": 1}
     recovered = store.find_task_by_id(task.task_id)
-    expected = {"prompt_tokens": 11000, "completion_tokens": 1429, "total_tokens": 12429, "llm_calls": 503, "unreported_calls": 501, "tool_calls": 2}
+    expected = {
+        "prompt_tokens": 11000,
+        "completion_tokens": 1429,
+        "total_tokens": 12429,
+        "llm_calls": 503,
+        "unreported_calls": 501,
+        "tool_calls": 3,
+        "tool_calls_ok": 1,
+        "tool_calls_failed": 2,
+    }
     assert {key: getattr(recovered.usage, key) for key in expected} == expected
     assert recovered.status == "paused" and recovered.wait_reason == "recovered_pause"
     assert {j["call_id"]: j["status"] for j in store.latest_journal_by_call(task.umo, task.task_id)} == {"done": "completed", "failed": "failed", "inflight": "unknown"}
     assert store.find_task_by_id(paused.task_id).usage.total_tokens == 7
     assert store.find_task_by_id(paused.task_id).wait_reason == "human_paused"
     assert restarted.recover_on_startup() == {"unknown_marked": 0, "paused": 0}
-    recovered.usage.tool_calls = 99
-    store.save_task(recovered)
     assert restarted._reconcile_usage_from_events(recovered) is False
-    assert recovered.usage.tool_calls == 99
     ahead = TaskMeta.from_dict(recovered.to_dict())
-    for field in expected:
+    for field in ("prompt_tokens", "completion_tokens", "total_tokens", "llm_calls", "unreported_calls"):
         setattr(ahead.usage, field, expected[field] + 1000)
     ahead.usage.ticks_used = 7
     snapshot = ahead.usage.to_dict()
@@ -508,7 +519,7 @@ def test_recover_on_startup_reconciles_usage_and_send_dm_logs_warning(lab_env, m
     assert store.find_task_by_id(task.task_id).usage.total_tokens == 12429
     assert asyncio.run(restarted.stop(task.task_id))["ended"] is True
     stopped = store.find_task_by_id(task.task_id)
-    assert stopped.usage.total_tokens == 12432 and stopped.usage.tool_calls == 99
+    assert stopped.usage.total_tokens == 12432 and stopped.usage.tool_calls == 3
     store.append_event(paused.umo, paused.task_id, "usage", {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5, "reported": True})
     assert asyncio.run(restarted.deliver_as_is(paused.task_id))["ended"] is True
     delivered = store.find_task_by_id(paused.task_id)
@@ -652,7 +663,7 @@ def test_wrapped_search_bombs_and_approved_override_remain_denied(lab_env):
         ("astrbot_execute_shell", {"command": 'rg -g "*?*" needle .'}, "node_modules"),
         ("astrbot_execute_shell", {"command": "find / -maxdepth 999999"}, "maxdepth"),
     ]
-    for phase in ("planning", "executing"):
+    for phase_idx, phase in enumerate(("planning", "executing"), start=1):
         task = _task(lab_env, phase=phase)
         assert _assess(lab_env, task, "astrbot_grep_tool", {
             "path": ".", "pattern": "needle", "glob": "*.py"
@@ -667,7 +678,9 @@ def test_wrapped_search_bombs_and_approved_override_remain_denied(lab_env):
                         None, tools[name], args, task.task_id, approved_override=override
                     ))
                 assert expected in str(caught.value), (phase, args, override, str(caught.value))
-        assert lab_env.store.latest_journal_by_call(task.umo, task.task_id) == []
+        journal = lab_env.store.latest_journal_by_call(task.umo, task.task_id)
+        assert len(journal) == len(cases) * 2 * phase_idx
+        assert all(j["status"] == "denied" for j in journal)
     assert invoked == []
 
 

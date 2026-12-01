@@ -1,4 +1,4 @@
-"""Core data models for Agent Lab v1.0.0.
+"""Core data models for Agent Lab v1.1.0.
 
 Single Source of Truth:
 - No canvas nodes/edges, no workflow_data triplication, no dead legacy fields.
@@ -24,6 +24,16 @@ def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
     try:
         n = int(val)
     except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _clamp_float(val: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return default
+    if n != n:  # NaN guard
         return default
     return max(lo, min(hi, n))
 
@@ -75,7 +85,8 @@ class ContinuityConfig:
     context_tokens: int = 100_000        # soft ceiling used with context_percent
     context_percent: int = 55            # compact at 55% (55k default, safer than old 89.6k)
     summary_chars: int = 5000            # handoff summary hard cap
-    ingress_cap_bytes: int = 14_336      # 14 KiB one-shot tool output cap (full saved to disk)
+    ingress_cap_bytes: int = 12_288      # 12 KiB one-shot tool output cap (full saved to disk)
+    min_handoff_ratio: float = 0.6       # minimum context usage ratio before handoff compaction
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -87,7 +98,8 @@ class ContinuityConfig:
             context_tokens=_clamp_int(d.get("context_tokens"), 100_000, 4_000, 10_000_000),
             context_percent=_clamp_int(d.get("context_percent"), 55, 30, 85),
             summary_chars=_clamp_int(d.get("summary_chars"), 5000, 1000, 16_000),
-            ingress_cap_bytes=_clamp_int(d.get("ingress_cap_bytes"), 14_336, 2048, 65_536),
+            ingress_cap_bytes=_clamp_int(d.get("ingress_cap_bytes"), 12_288, 2048, 65_536),
+            min_handoff_ratio=_clamp_float(d.get("min_handoff_ratio"), 0.6, 0.0, 1.0),
         )
 
 
@@ -161,6 +173,11 @@ class Profile:
     system_prompt: str = ""
     task_prompt: str = ""
     permission_mode: str = "standard"    # readonly | standard | full
+    approval_policy: str = "standard"    # lightweight | standard | strict
+    core_tools_only: bool = True         # mount only core engineering + control tools unless explicitly enabled
+    compact_persona: bool = True         # use concise persona voice in background task mode
+    include_host_skills: bool = False    # do not dump unrelated daily host skills into background turns
+    editable_guidance_prompt: str = ""   # empty means use default guidance prompt from context_engine.py
     plugin_blacklist: list[str] = field(default_factory=list)
     enabled_tools: list[str] = field(default_factory=list)    # empty = allow all non-disabled
     disabled_tools: list[str] = field(default_factory=list)   # HARD-blocked even in full mode!
@@ -180,6 +197,11 @@ class Profile:
             "system_prompt": self.system_prompt,
             "task_prompt": self.task_prompt,
             "permission_mode": self.permission_mode,
+            "approval_policy": self.approval_policy,
+            "core_tools_only": self.core_tools_only,
+            "compact_persona": self.compact_persona,
+            "include_host_skills": self.include_host_skills,
+            "editable_guidance_prompt": self.editable_guidance_prompt,
             "plugin_blacklist": list(self.plugin_blacklist),
             "enabled_tools": list(self.enabled_tools),
             "disabled_tools": list(self.disabled_tools),
@@ -197,6 +219,9 @@ class Profile:
         mode = str(d.get("permission_mode") or "standard").strip().lower()
         if mode not in {"readonly", "standard", "full"}:
             mode = "standard"
+        approval_policy = str(d.get("approval_policy") or "standard").strip().lower()
+        if approval_policy not in {"lightweight", "standard", "strict"}:
+            approval_policy = "standard"
         risks: dict[str, str] = {}
         for k, v in (d.get("tool_risk_overrides") or {}).items():
             rv = str(v or "").strip().lower()
@@ -210,6 +235,11 @@ class Profile:
             system_prompt=str(d.get("system_prompt") or "").strip()[:3000],
             task_prompt=str(d.get("task_prompt") or "").strip()[:3000],
             permission_mode=mode,
+            approval_policy=approval_policy,
+            core_tools_only=bool(d.get("core_tools_only", True)),
+            compact_persona=bool(d.get("compact_persona", True)),
+            include_host_skills=bool(d.get("include_host_skills", False)),
+            editable_guidance_prompt=str(d.get("editable_guidance_prompt") or "").strip()[:6000],
             plugin_blacklist=_str_list(d.get("plugin_blacklist"), limit=200),
             enabled_tools=_str_list(d.get("enabled_tools"), limit=500),
             disabled_tools=_str_list(d.get("disabled_tools"), limit=500),
@@ -230,8 +260,12 @@ def default_profiles() -> list[Profile]:
             description="常规任务默认方案：先只读探索出计划，审批后在授权目录内读写与测试，高危操作自动请示。",
             is_default=True,
             permission_mode="standard",
+            approval_policy="standard",
+            core_tools_only=True,
+            compact_persona=True,
+            include_host_skills=False,
             budget=BudgetConfig(max_total_ticks=40, max_total_seconds=1800, native_steps=24),
-            continuity=ContinuityConfig(context_tokens=100_000, context_percent=55, summary_chars=5000, ingress_cap_bytes=14_336),
+            continuity=ContinuityConfig(context_tokens=100_000, context_percent=55, summary_chars=5000, ingress_cap_bytes=12_288),
         ),
         Profile(
             profile_id="readonly_research",
@@ -239,6 +273,10 @@ def default_profiles() -> list[Profile]:
             description="仅开放读取、搜索与只读命令，严禁写入文件或执行破坏性操作，适合代码审计与资料调研。",
             is_default=False,
             permission_mode="readonly",
+            approval_policy="lightweight",
+            core_tools_only=True,
+            compact_persona=True,
+            include_host_skills=False,
             task_prompt="本方案为只读模式：专注信息搜集、代码审计与结构化结论，不做任何文件修改。",
             budget=BudgetConfig(max_total_ticks=25, max_total_seconds=900, native_steps=20),
             continuity=ContinuityConfig(context_tokens=80_000, context_percent=55, summary_chars=4500, ingress_cap_bytes=12_288),
@@ -249,8 +287,12 @@ def default_profiles() -> list[Profile]:
             description="在授权工作区内放宽常规操作限制，保留禁令工具与高危破坏性操作拦截，适合复杂长周期工程。",
             is_default=False,
             permission_mode="full",
+            approval_policy="lightweight",
+            core_tools_only=True,
+            compact_persona=True,
+            include_host_skills=False,
             budget=BudgetConfig(max_total_ticks=80, max_total_seconds=3600, native_steps=32),
-            continuity=ContinuityConfig(context_tokens=128_000, context_percent=55, summary_chars=6000, ingress_cap_bytes=16_384),
+            continuity=ContinuityConfig(context_tokens=128_000, context_percent=55, summary_chars=6000, ingress_cap_bytes=12_288),
         ),
     ]
 
@@ -265,6 +307,7 @@ class Project:
     source_umo: str = ""
     platform_id: str = ""
     profile_id: str = "default"
+    workspace_dir: str = ""              # primary working directory for this project
     summary: str = ""
     summary_kind: str = ""               # automatic_handoff | bot_summary | manual
     summary_source_task_id: str = ""
@@ -281,6 +324,7 @@ class Project:
             "source_umo": self.source_umo,
             "platform_id": self.platform_id,
             "profile_id": self.profile_id,
+            "workspace_dir": self.workspace_dir,
             "summary": self.summary,
             "summary_kind": self.summary_kind,
             "summary_source_task_id": self.summary_source_task_id,
@@ -300,6 +344,7 @@ class Project:
             source_umo=str(d.get("source_umo") or "").strip(),
             platform_id=str(d.get("platform_id") or "").strip(),
             profile_id=str(d.get("profile_id") or "default").strip() or "default",
+            workspace_dir=str(d.get("workspace_dir") or "").strip()[:500],
             summary=str(d.get("summary") or "")[:2000],
             summary_kind=str(d.get("summary_kind") or ""),
             summary_source_task_id=str(d.get("summary_source_task_id") or ""),
@@ -464,9 +509,15 @@ class UsageTotals:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cached_tokens: int = 0
+    input_uncached_tokens: int = 0
     llm_calls: int = 0
     unreported_calls: int = 0
     tool_calls: int = 0
+    tool_calls_ok: int = 0
+    tool_calls_failed: int = 0
+    tool_calls_blocked: int = 0
+    tool_calls_control: int = 0
     ticks_used: int = 0
     last_context_chars: int = 0
     last_estimated_tokens: int = 0
@@ -484,9 +535,15 @@ class UsageTotals:
             prompt_tokens=int(d.get("prompt_tokens") or 0),
             completion_tokens=int(d.get("completion_tokens") or 0),
             total_tokens=int(d.get("total_tokens") or 0),
+            cached_tokens=int(d.get("cached_tokens") or 0),
+            input_uncached_tokens=int(d.get("input_uncached_tokens") or 0),
             llm_calls=int(d.get("llm_calls") or 0),
             unreported_calls=int(d.get("unreported_calls") or 0),
             tool_calls=int(d.get("tool_calls") or 0),
+            tool_calls_ok=int(d.get("tool_calls_ok") or 0),
+            tool_calls_failed=int(d.get("tool_calls_failed") or 0),
+            tool_calls_blocked=int(d.get("tool_calls_blocked") or 0),
+            tool_calls_control=int(d.get("tool_calls_control") or 0),
             ticks_used=int(d.get("ticks_used") or 0),
             last_context_chars=int(d.get("last_context_chars") or 0),
             last_estimated_tokens=int(d.get("last_estimated_tokens") or 0),

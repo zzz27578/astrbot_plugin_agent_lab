@@ -1,4 +1,4 @@
-"""Single-Source-of-Truth storage for Agent Lab v1.0.0.
+"""Single-Source-of-Truth storage for Agent Lab v1.1.0.
 
 Key guarantees:
 1. Compact meta.json (<5KB) + O(1) append-only events.jsonl (journal/messages/usage/logs).
@@ -62,6 +62,24 @@ def _dir_size(path: Path) -> int:
             except OSError:
                 pass
     return total
+
+
+def _truncate_boundary(text: str, limit: int) -> str:
+    """Truncate text cleanly at paragraph, line, or sentence boundaries."""
+    if not text or limit <= 0 or len(text) <= limit:
+        return text
+    floor = int(limit * 0.65)
+    suffix = "\n…（摘要已按边界截断）"
+    idx = text.rfind("\n\n", floor, limit)
+    if idx != -1:
+        return text[:idx].rstrip() + suffix
+    idx = text.rfind("\n", floor, limit)
+    if idx != -1:
+        return text[:idx].rstrip() + suffix
+    for i in range(limit - 1, floor - 1, -1):
+        if text[i] in ("。", "！", "？", ".", "!", "?"):
+            return text[: i + 1].rstrip() + suffix
+    return text[: max(1, limit - 12)] + "…"
 
 
 class AgentLabStore:
@@ -516,10 +534,11 @@ class AgentLabStore:
     def read_project_summary(self, project_id: str, limit: int = 4000) -> str:
         path = self.project_summary_path(project_id)
         try:
-            return path.read_text(encoding="utf-8-sig")[:limit]
+            text = path.read_text(encoding="utf-8-sig")
         except FileNotFoundError:
             proj = self.get_project(project_id)
-            return (proj.summary[:limit] if proj else "")
+            text = proj.summary if proj else ""
+        return _truncate_boundary(text, limit)
 
     def daily_summary_for_umo(self, umo: str) -> str:
         proj = self.selected_project(umo)
@@ -601,6 +620,34 @@ class AgentLabStore:
                     "time": now_iso(),
                 },
             )
+
+    def clear_ended_fence(self, task_id: str) -> None:
+        """Remove ended/<task_id>.json if it exists."""
+        with self._lock:
+            try:
+                ep = self.ended_path(task_id)
+            except ValueError:
+                return
+            if ep.exists():
+                try:
+                    ep.unlink()
+                except OSError:
+                    pass
+
+    def clear_active_task_if_matches(self, umo: str, task_id: str) -> None:
+        """Remove sessions/<umo_hash>/active_task.json if its task_id matches."""
+        with self._lock:
+            if not umo:
+                return
+            ap = self.active_task_path(umo)
+            if not ap.exists():
+                return
+            cur = self._read_json(ap, {})
+            if isinstance(cur, dict) and cur.get("task_id") == task_id:
+                try:
+                    ap.unlink()
+                except OSError:
+                    pass
 
     # ── Task CRUD & Append-Only JSONL Events ─────────────────────────────────
 
@@ -702,6 +749,131 @@ class AgentLabStore:
             tasks.sort(key=lambda x: x.updated_at, reverse=True)
             return tasks
 
+    def delete_task(self, task_id: str, *, allow_running: bool = False) -> dict[str, Any]:
+        """Delete a task directory, active pointer, ended fence, and index entry."""
+        with self._lock:
+            self._validate_task_id(task_id)
+            task = self.find_task_by_id(task_id)
+            idx = self._projects_index()
+            idx_entry = idx["tasks"].get(task_id)
+            if not isinstance(idx_entry, dict):
+                idx_entry = None
+
+            if task and task.status == "running" and not allow_running:
+                raise ValueError("任务正在运行中，请先停止或确认强制停删")
+
+            umo = task.umo if task else str((idx_entry or {}).get("umo") or "")
+            project_id = task.project_id if task else str((idx_entry or {}).get("project_id") or "")
+
+            candidate_dirs: list[Path] = []
+            if umo:
+                candidate_dirs.append(self.task_dir(umo, task_id))
+            else:
+                for sdir in self.sessions_dir.iterdir():
+                    if sdir.is_dir():
+                        td = sdir / "tasks" / task_id
+                        if td.exists():
+                            candidate_dirs.append(td)
+
+            ep = self.ended_path(task_id)
+            has_any_dir = any(td.exists() for td in candidate_dirs)
+            if not task and not idx_entry and not has_any_dir and not ep.exists():
+                raise ValueError(f"任务不存在: {task_id}")
+
+            freed = 0
+            for td in candidate_dirs:
+                if td.exists():
+                    freed += _dir_size(td)
+                    shutil.rmtree(td, ignore_errors=True)
+            if ep.exists():
+                freed += _dir_size(ep)
+
+            if umo:
+                self.clear_active_task_if_matches(umo, task_id)
+            else:
+                for sdir in self.sessions_dir.iterdir():
+                    if not sdir.is_dir():
+                        continue
+                    ap = sdir / "active_task.json"
+                    if ap.exists():
+                        cur = self._read_json(ap, {})
+                        if isinstance(cur, dict) and cur.get("task_id") == task_id:
+                            try:
+                                ap.unlink()
+                            except OSError:
+                                pass
+            self.clear_ended_fence(task_id)
+
+            idx["tasks"].pop(task_id, None)
+            idx["selected"] = {k: v for k, v in idx["selected"].items() if v != task_id}
+            self._write_json(self.projects_index_path, idx)
+            return {
+                "deleted": True,
+                "task_id": task_id,
+                "project_id": project_id,
+                "freed_bytes": freed,
+            }
+
+    def delete_project(self, project_id: str, *, allow_running: bool = False) -> dict[str, Any]:
+        """Delete a project, all its tasks, its directory, and index entries."""
+        with self._lock:
+            idx = self._projects_index()
+            proj_exists = any(p.get("project_id") == project_id for p in idx["projects"])
+            pdir = self.project_dir(project_id)
+            tasks = self.list_tasks(project_id=project_id)
+            indexed_tids = [
+                tid
+                for tid, info in idx["tasks"].items()
+                if isinstance(info, dict) and info.get("project_id") == project_id
+            ]
+            if not proj_exists and not pdir.exists() and not tasks and not indexed_tids:
+                raise ValueError(f"项目不存在: {project_id}")
+
+            for t in tasks:
+                if t.status == "running" and not allow_running:
+                    raise ValueError("项目下存在运行中的任务，请先停止或确认强制停删")
+
+            task_ids: list[str] = []
+            seen_tids: set[str] = set()
+            for t in tasks:
+                if t.task_id not in seen_tids:
+                    seen_tids.add(t.task_id)
+                    task_ids.append(t.task_id)
+            for tid in indexed_tids:
+                if tid not in seen_tids:
+                    seen_tids.add(tid)
+                    task_ids.append(tid)
+
+            freed = 0
+            deleted_count = 0
+            for tid in task_ids:
+                try:
+                    res = self.delete_task(tid, allow_running=allow_running)
+                    freed += int(res.get("freed_bytes") or 0)
+                    deleted_count += 1
+                except ValueError:
+                    pass
+
+            if pdir.exists():
+                freed += _dir_size(pdir)
+                shutil.rmtree(pdir, ignore_errors=True)
+
+            idx = self._projects_index()
+            idx["projects"] = [p for p in idx["projects"] if p.get("project_id") != project_id]
+            idx["tasks"] = {
+                tid: info
+                for tid, info in idx["tasks"].items()
+                if not (isinstance(info, dict) and info.get("project_id") == project_id)
+            }
+            idx["selected"] = {u: p for u, p in idx["selected"].items() if p != project_id}
+            self._write_json(self.projects_index_path, idx)
+            return {
+                "deleted": True,
+                "project_id": project_id,
+                "deleted_tasks": deleted_count,
+                "freed_bytes": freed,
+            }
+
     def append_event(
         self,
         umo: str,
@@ -732,8 +904,8 @@ class AgentLabStore:
         umo: str,
         task_id: str,
         *,
-        kind: str = "",
-        limit: int = 500,
+        kind: str | None = "",
+        limit: int | None = 500,
     ) -> list[dict[str, Any]]:
         path = self.task_events_path(umo, task_id)
         if not path.exists():
@@ -754,7 +926,7 @@ class AgentLabStore:
                     rows.append(item)
         except OSError:
             return []
-        return rows[-limit:] if limit > 0 else rows
+        return rows[-limit:] if (limit is not None and limit > 0) else rows
 
     def latest_journal_by_call(self, umo: str, task_id: str) -> list[dict[str, Any]]:
         """Fold append-only journal events by call_id into ordered call states."""
@@ -850,9 +1022,17 @@ class AgentLabStore:
             "projects": per_project,
         }
 
-    def cleanup_preview(self, scope: str, *, project_id: str = "", task_id: str = "") -> dict[str, Any]:
+    def cleanup_preview(
+        self,
+        scope: str,
+        *,
+        project_id: str = "",
+        task_id: str = "",
+        allow_running: bool = False,
+    ) -> dict[str, Any]:
         """Step 1 of safe cleanup: list affected paths & bytes and issue a 5-min confirm token."""
         paths: list[Path] = []
+        task_entries: list[dict[str, str]] = []
         if scope == "task_cache" and task_id:
             task = self.find_task_by_id(task_id)
             if not task:
@@ -863,9 +1043,10 @@ class AgentLabStore:
             task = self.find_task_by_id(task_id)
             if not task:
                 raise ValueError("任务不存在。")
-            if task.status == "running":
+            if task.status == "running" and not allow_running:
                 raise ValueError("运行中的任务不能删除历史，请先停止。")
             paths = [self.task_dir(task.umo, task.task_id)]
+            task_entries = [{"task_id": task.task_id, "umo": task.umo}]
         elif scope == "project_cache" and project_id:
             for t in self.list_tasks(project_id=project_id):
                 tdir = self.task_dir(t.umo, t.task_id)
@@ -874,9 +1055,14 @@ class AgentLabStore:
                         paths.append(tdir / sub)
         elif scope == "project" and project_id:
             for t in self.list_tasks(project_id=project_id):
-                if t.status == "running":
+                if t.status == "running" and not allow_running:
                     raise ValueError("项目下存在运行中的任务，请先停止。")
                 paths.append(self.task_dir(t.umo, t.task_id))
+                task_entries.append({"task_id": t.task_id, "umo": t.umo})
+            for tid, info in self.tasks_index().items():
+                if isinstance(info, dict) and info.get("project_id") == project_id:
+                    if not any(e["task_id"] == tid for e in task_entries):
+                        task_entries.append({"task_id": tid, "umo": str(info.get("umo") or "")})
             paths.append(self.project_dir(project_id))
         else:
             raise ValueError(f"不支持的清理范围: {scope}")
@@ -888,6 +1074,7 @@ class AgentLabStore:
                 "scope": scope,
                 "project_id": project_id,
                 "task_id": task_id,
+                "task_entries": task_entries,
                 "paths": [str(p) for p in paths],
                 "expires_at": time.time() + 300,
             }
@@ -919,15 +1106,50 @@ class AgentLabStore:
                     except OSError:
                         pass
             scope = entry["scope"]
+            task_entries = entry.get("task_entries") or []
             if scope == "task_history" and entry.get("task_id"):
+                tid = entry["task_id"]
+                for te in task_entries:
+                    self.clear_active_task_if_matches(str(te.get("umo") or ""), tid)
+                ep = self.ended_path(tid)
+                if ep.exists():
+                    removed_bytes += _dir_size(ep)
+                self.clear_ended_fence(tid)
                 idx = self._projects_index()
-                idx["tasks"].pop(entry["task_id"], None)
+                idx["tasks"].pop(tid, None)
+                idx["selected"] = {u: p for u, p in idx["selected"].items() if p != tid}
                 self._write_json(self.projects_index_path, idx)
             elif scope == "project" and entry.get("project_id"):
                 pid = entry["project_id"]
+                for te in task_entries:
+                    tid = str(te.get("task_id") or "")
+                    if not tid:
+                        continue
+                    self.clear_active_task_if_matches(str(te.get("umo") or ""), tid)
+                    try:
+                        ep = self.ended_path(tid)
+                        if ep.exists():
+                            removed_bytes += _dir_size(ep)
+                    except ValueError:
+                        pass
+                    self.clear_ended_fence(tid)
                 idx = self._projects_index()
+                for tid, info in list(idx["tasks"].items()):
+                    if isinstance(info, dict) and info.get("project_id") == pid:
+                        self.clear_active_task_if_matches(str(info.get("umo") or ""), tid)
+                        try:
+                            ep = self.ended_path(tid)
+                            if ep.exists():
+                                removed_bytes += _dir_size(ep)
+                        except ValueError:
+                            pass
+                        self.clear_ended_fence(tid)
                 idx["projects"] = [p for p in idx["projects"] if p.get("project_id") != pid]
-                idx["tasks"] = {tid: info for tid, info in idx["tasks"].items() if info.get("project_id") != pid}
+                idx["tasks"] = {
+                    tid: info
+                    for tid, info in idx["tasks"].items()
+                    if not (isinstance(info, dict) and info.get("project_id") == pid)
+                }
                 idx["selected"] = {u: p for u, p in idx["selected"].items() if p != pid}
                 self._write_json(self.projects_index_path, idx)
             return {"ok": True, "scope": scope, "removed_bytes": removed_bytes}

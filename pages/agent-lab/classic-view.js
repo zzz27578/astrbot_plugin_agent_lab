@@ -1,5 +1,5 @@
 /**
- * Unified Cold-Minimalist Classic WebUI for Agent Lab v1.0.0.
+ * Unified Cold-Minimalist Classic WebUI for Agent Lab v1.1.0.
  * Pure vanilla ES module with AbortController cleanup, XSS-safe esc(),
  * zero native dialogs, and 100% API alignment with WebUIController.
  */
@@ -14,8 +14,8 @@ import {
   statusLabel,
   taskPendingInfo,
   waitReasonLabel,
-} from "./store.js?v=1.0.0-r2";
-import { requestResize } from "./api.js?v=1.0.0-r2";
+} from "./store.js?v=1.1.0";
+import { requestResize } from "./api.js?v=1.1.0";
 
 const NAV_ITEMS = [
   { id: "projects", label: "项目与任务" },
@@ -53,6 +53,40 @@ function profileModeBadgeLabel(mode) {
   return "标准保护";
 }
 
+function approvalPolicyLabel(policy) {
+  if (policy === "lightweight") return "轻量免打扰";
+  if (policy === "strict") return "严格审批";
+  return "标准两阶段";
+}
+
+function calcCacheHitPct(usage) {
+  const prompt = Number(usage?.prompt_tokens || 0);
+  const cached = Number(usage?.cached_tokens || 0);
+  if (prompt <= 0) return "0%";
+  const pct = (cached / prompt) * 100;
+  return `${pct >= 10 || pct === 0 ? Math.round(pct) : pct.toFixed(1)}%`;
+}
+
+function renderJournalBadgesHtml(entry) {
+  const status = String(entry?.status || "-");
+  const isControl = entry?.category === "control" || status === "control";
+  const badgeMap = {
+    completed: { cls: "is-completed", label: "completed" },
+    failed: { cls: "is-failed", label: "failed" },
+    denied: { cls: "is-denied", label: "denied" },
+    review_blocked: { cls: "is-blocked", label: "review_blocked" },
+    control: { cls: "is-control", label: "control" },
+    started: { cls: "is-muted", label: "started" },
+    unknown: { cls: "is-blocked", label: "unknown" },
+  };
+  const b = badgeMap[status] || { cls: "is-muted", label: status };
+  const parts = [`<span class="cl-audit-badge ${b.cls}">${esc(b.label)}</span>`];
+  if (isControl && status !== "control") {
+    parts.push(`<span class="cl-audit-badge is-control">control</span>`);
+  }
+  return parts.join("");
+}
+
 export function mountClassicView(store) {
   const ac = new AbortController();
   const { signal } = ac;
@@ -73,6 +107,7 @@ export function mountClassicView(store) {
   let runtimeTicker = null;
   let profileDraft = null;
   let profileDraftId = "";
+  let promptPreviewState = null;
   let lastViewKey = "";
 
   // ── Scroll, <details> & Cursor Preservation ───────────────────────────────
@@ -309,6 +344,8 @@ export function mountClassicView(store) {
     const projects = store.state.projects || [];
     const tasks = store.state.tasks || [];
     const totalBytes = store.state.storage?.total_bytes || 0;
+    const sessionUsage = store.state.session_usage || {};
+    const projectUsageMap = store.state.project_usage || {};
     const q = (store.projectSearch || "").trim().toLowerCase();
     const filtered = projects.filter((p) => {
       if (!q) return true;
@@ -331,10 +368,14 @@ export function mountClassicView(store) {
           </div>
         </div>
 
-        <div class="project-hero-strip">
+        <div class="project-hero-strip project-hero-strip-4">
           <div><strong>${projects.length}</strong><span>项目数</span></div>
           <div><strong>${tasks.length}</strong><span>任务记录</span></div>
           <div><strong>${esc(fmtBytes(totalBytes))}</strong><span>磁盘占用</span></div>
+          <div>
+            <strong>${esc(fmtNum(sessionUsage.total_tokens || 0))}</strong>
+            <span>全局 Token（LLM ${esc(fmtNum(sessionUsage.llm_calls || 0))} · 工具 ${esc(fmtNum(sessionUsage.tool_calls || 0))} · 缓存 ${esc(calcCacheHitPct(sessionUsage))}）</span>
+          </div>
         </div>
 
         <div class="project-toolbar">
@@ -360,24 +401,31 @@ export function mountClassicView(store) {
                     const runCount = typeof p.running_count === "number" ? p.running_count : pTasks.filter((t) => t.status === "running").length;
                     const pendCount = typeof p.pending_count === "number" ? p.pending_count : pTasks.reduce((s, t) => s + taskPendingInfo(t).total, 0);
                     const summaryText = (p.summary || "").trim() || "暂无项目摘要。";
+                    const pu = projectUsageMap[p.project_id] || {};
                     return `
-                      <button type="button" class="project-folder-card" data-open-project="${esc(p.project_id)}">
-                        <div class="project-folder-top">
-                          <span class="project-folder-icon">${FOLDER_SVG}</span>
-                          <span class="project-cat-tag">${esc(p.category || "通用")}</span>
+                      <div class="project-folder-card">
+                        <div class="project-folder-main" role="button" tabindex="0" data-open-project-card="${esc(p.project_id)}">
+                          <div class="project-folder-top">
+                            <span class="project-folder-icon">${FOLDER_SVG}</span>
+                            <span class="project-cat-tag">${esc(p.category || "通用")}</span>
+                          </div>
+                          <div class="project-folder-title">${esc(p.title)}</div>
+                          <p class="project-folder-desc">${esc(summaryText)}</p>
+                          <div class="project-folder-usage">
+                            <span>Token ${esc(fmtNum(pu.total_tokens || 0))} · 缓存 ${esc(calcCacheHitPct(pu))}</span>
+                            <span>LLM ${esc(fmtNum(pu.llm_calls || 0))} · 工具 ${esc(fmtNum(pu.tool_calls || 0))}</span>
+                          </div>
                         </div>
-                        <div class="project-folder-title">${esc(p.title)}</div>
-                        <p class="project-folder-desc">${esc(summaryText)}</p>
                         <div class="project-folder-foot">
-                          <span>${pTasks.length} 个任务</span>
-                          <span>
-                            ${runCount > 0 ? `<span class="has-running">${runCount} 运行中</span>` : ""}
-                            ${runCount > 0 && pendCount > 0 ? " · " : ""}
-                            ${pendCount > 0 ? `<span class="has-pending">${pendCount} 待处理</span>` : ""}
-                            ${runCount === 0 && pendCount === 0 ? esc(fmtTime(p.updated_at)) : ""}
+                          <span class="project-folder-stats">
+                            <span>${pTasks.length} 个任务</span>
+                            ${runCount > 0 ? `<span class="has-running"> · ${runCount} 运行中</span>` : ""}
+                            ${pendCount > 0 ? `<span class="has-pending"> · ${pendCount} 待处理</span>` : ""}
+                            ${runCount === 0 && pendCount === 0 ? `<span> · ${esc(fmtTime(p.updated_at))}</span>` : ""}
                           </span>
+                          <button type="button" class="cl-btn cl-btn-sm cl-btn-danger" data-action="delete-project" data-project-id="${esc(p.project_id)}">删除项目</button>
                         </div>
-                      </button>
+                      </div>
                     `;
                   })
                   .join("")}
@@ -389,6 +437,7 @@ export function mountClassicView(store) {
 
   function renderProjectDetail(project) {
     const tab = store.projectTab || "tasks";
+    const pu = (store.state.project_usage || {})[project.project_id] || {};
     return `
       <div>
         <div class="cl-breadcrumb-bar">
@@ -401,14 +450,21 @@ export function mountClassicView(store) {
         </div>
 
         <div class="cl-header">
-          <div>
+          <div style="min-width:0;flex:1;">
             <div class="cl-title-row">
               <h1>${esc(project.title)}</h1>
               <span class="project-cat-tag">${esc(project.category || "通用")}</span>
             </div>
+            <div class="cl-proj-usage-line">
+              <span>累计 ${esc(fmtNum(pu.total_tokens || 0))} tokens（输入 ${esc(fmtNum(pu.prompt_tokens || 0))} / 输出 ${esc(fmtNum(pu.completion_tokens || 0))} / 缓存 ${esc(fmtNum(pu.cached_tokens || 0))} · 命中 ${esc(calcCacheHitPct(pu))}）</span>
+              <span>LLM ${esc(fmtNum(pu.llm_calls || 0))} 次</span>
+              <span>工具 ${esc(fmtNum(pu.tool_calls || 0))} 次（成功 ${pu.tool_calls_ok || 0} / 失败 ${pu.tool_calls_failed || 0} / 拦截 ${pu.tool_calls_blocked || 0} / 控制 ${pu.tool_calls_control || 0}）</span>
+              ${project.workspace_dir ? `<span>主目录 <code>${esc(project.workspace_dir)}</code></span>` : ""}
+            </div>
           </div>
           <div class="cl-actions">
             <button type="button" class="cl-btn cl-btn-primary" data-action="open-create-task" data-project-id="${esc(project.project_id)}">+ 新建任务</button>
+            <button type="button" class="cl-btn cl-btn-danger" data-action="delete-project" data-project-id="${esc(project.project_id)}">删除项目</button>
           </div>
         </div>
 
@@ -458,11 +514,14 @@ export function mountClassicView(store) {
               const pend = taskPendingInfo(t, store.getTaskDetail(t.task_id)?.unknown_calls);
               const isSel = t.task_id === task.task_id;
               return `
-                <button type="button" class="cl-task-pill ${isSel ? "active" : ""}" data-open-task="${esc(t.task_id)}">
-                  <span class="project-dot ${esc(t.status)}"></span>
-                  <span class="cl-task-pill-label">${esc(t.goal || t.task_id)}</span>
-                  ${pend.total > 0 ? `<span class="cl-task-pill-meta">(${pend.total})</span>` : ""}
-                </button>
+                <div class="cl-task-pill-wrap ${isSel ? "active" : ""}">
+                  <button type="button" class="cl-task-pill" data-open-task="${esc(t.task_id)}">
+                    <span class="project-dot ${esc(t.status)}"></span>
+                    <span class="cl-task-pill-label">${esc(t.goal || t.task_id)}</span>
+                    ${pend.total > 0 ? `<span class="cl-task-pill-meta">(${pend.total})</span>` : ""}
+                  </button>
+                  <button type="button" class="cl-task-pill-del" data-action="delete-task" data-task-id="${esc(t.task_id)}" title="删除任务" aria-label="删除任务 ${esc(t.goal || t.task_id)}">删除</button>
+                </div>
               `;
             })
             .join("")}
@@ -501,7 +560,17 @@ export function mountClassicView(store) {
     const handoffPct = Number(continuity.context_percent || 55);
     const handoffThreshold = Math.round((ctxCap * handoffPct) / 100);
     const estCtx = Number(usage.last_estimated_tokens || 0);
-    const ctxRatioPct = Math.min(100, Math.round((estCtx / Math.max(1, handoffThreshold)) * 100));
+    const ctxWaterPct = Math.min(100, Math.round((estCtx / ctxCap) * 100));
+    const promptTokens = Number(usage.prompt_tokens || 0);
+    const completionTokens = Number(usage.completion_tokens || 0);
+    const cachedTokens = Number(usage.cached_tokens || 0);
+    const totalTokens = Number(usage.total_tokens || 0);
+    const llmCalls = Number(usage.llm_calls || 0);
+    const toolTotal = Number(usage.tool_calls || 0);
+    const toolOk = Number(usage.tool_calls_ok || 0);
+    const toolFailed = Number(usage.tool_calls_failed || 0);
+    const toolBlocked = Number(usage.tool_calls_blocked || 0);
+    const toolControl = Number(usage.tool_calls_control || 0);
 
     // AT MOST 1 status badge in task header
     const isPositive = task.status === "running" || task.status === "completed";
@@ -546,6 +615,7 @@ export function mountClassicView(store) {
             ${!isTerminal ? `<button type="button" class="cl-btn cl-btn-sm cl-btn-danger" data-task-action="stop" data-task-id="${esc(task.task_id)}">停止任务</button>` : ""}
             <button type="button" class="cl-btn cl-btn-sm" data-task-action="move" data-task-id="${esc(task.task_id)}">归入项目</button>
             ${!isTerminal ? `<button type="button" class="cl-btn cl-btn-sm" data-task-action="budget" data-task-id="${esc(task.task_id)}">调整预算</button>` : ""}
+            <button type="button" class="cl-btn cl-btn-sm cl-btn-danger" data-action="delete-task" data-task-id="${esc(task.task_id)}">删除任务</button>
           </div>
         </div>
 
@@ -567,15 +637,19 @@ export function mountClassicView(store) {
                   <p class="cl-hint">进程在以下工具调用期间发生中断，请确认其真实状态：</p>
                   ${unknownCalls
                     .map(
-                      (c) => `
+                      (c) => {
+                        const cTool = c.tool_name || c.tool || "unknown_tool";
+                        const cArgs = c.arguments || c.args;
+                        return `
                     <div class="cl-unknown-item">
                       <div style="min-width:0;flex:1;">
-                        <div><strong><code>${esc(c.tool_name || "unknown_tool")}</code></strong> · <span class="cl-hint">${esc(c.call_id)} · ${esc(fmtTime(c.time))}</span></div>
-                        ${c.arguments ? `<pre class="cl-json-pre">${esc(JSON.stringify(c.arguments, null, 2))}</pre>` : ""}
+                        <div><strong><code>${esc(cTool)}</code></strong> · <span class="cl-hint">${esc(c.call_id)} · ${esc(fmtTime(c.time))}</span></div>
+                        ${cArgs ? `<pre class="cl-json-pre">${esc(JSON.stringify(cArgs, null, 2))}</pre>` : ""}
                       </div>
-                      <button type="button" class="cl-btn cl-btn-sm cl-btn-danger" data-action="open-reconcile" data-task-id="${esc(task.task_id)}" data-call-id="${esc(c.call_id)}" data-tool-name="${esc(c.tool_name || "")}">记录实际结果</button>
+                      <button type="button" class="cl-btn cl-btn-sm cl-btn-danger" data-action="open-reconcile" data-task-id="${esc(task.task_id)}" data-call-id="${esc(c.call_id)}" data-tool-name="${esc(c.tool_name || c.tool || "")}">记录实际结果</button>
                     </div>
-                  `
+                  `;
+                      }
                     )
                     .join("")}
                 </div>
@@ -709,28 +783,39 @@ export function mountClassicView(store) {
         <!-- Token & Context Watermark -->
         <div class="cl-card" style="margin-bottom:14px;">
           <div class="cl-card-title">
-            <span>Token 与上下文水位</span>
-            <span class="cl-hint">${esc(fmtNum(estCtx))} / ${esc(fmtNum(handoffThreshold))} tokens (${ctxRatioPct}%)</span>
+            <span>Token 与上下文统计</span>
+            <span class="cl-hint">当前水位 ${esc(fmtNum(estCtx))} / ${esc(fmtNum(ctxCap))} tokens (${ctxWaterPct}% · 交接阈值 ${handoffPct}% / ${esc(fmtNum(handoffThreshold))})</span>
           </div>
-          <div class="cl-progress-track">
-            <div class="cl-progress-fill ${ctxRatioPct >= 85 ? "danger" : ctxRatioPct >= 60 ? "" : "green"}" style="width:${ctxRatioPct}%"></div>
+          <div class="cl-progress-track" title="当前上下文水位 ${ctxWaterPct}%">
+            <div class="cl-progress-fill ${estCtx >= handoffThreshold || ctxWaterPct >= 85 ? "danger" : ctxWaterPct >= 55 ? "" : "green"}" style="width:${ctxWaterPct}%"></div>
           </div>
-          <details class="cl-details" data-detail-key="usage-${esc(task.task_id)}" style="margin-top:12px;margin-bottom:0;">
-            <summary>
-              <span>展开详细消耗指标</span>
-              <span class="cl-hint">累计 ${esc(fmtNum(usage.total_tokens || 0))} tokens</span>
-            </summary>
-            <div class="cl-details-body">
-              <div class="cl-stat-grid">
-                <div class="cl-stat-box"><span>累计 Token</span><strong>${esc(fmtNum(usage.total_tokens || 0))}</strong></div>
-                <div class="cl-stat-box"><span>估算上下文</span><strong>${esc(fmtNum(estCtx))}</strong></div>
-                <div class="cl-stat-box"><span>压缩阈值 (${handoffPct}%)</span><strong>${esc(fmtNum(handoffThreshold))}</strong></div>
-                <div class="cl-stat-box"><span>已交接次数</span><strong>${usage.handoff_count || 0}</strong></div>
-                <div class="cl-stat-box"><span>工具调用次数</span><strong>${usage.tool_calls || 0}${budget.max_total_tool_calls ? ` / ${budget.max_total_tool_calls}` : ""}</strong></div>
-                <div class="cl-stat-box"><span>运行轮次</span><strong>${usage.ticks_used || 0}${budget.max_total_ticks ? ` / ${budget.max_total_ticks}` : ""}</strong></div>
-              </div>
+          <div class="cl-stat-grid" style="margin-top:12px;">
+            <div class="cl-stat-box">
+              <span>累计总 Token</span>
+              <strong>${esc(fmtNum(totalTokens))}</strong>
+              <small class="cl-hint">轮次 ${usage.ticks_used || 0}${budget.max_total_ticks ? ` / ${budget.max_total_ticks}` : ""}</small>
             </div>
-          </details>
+            <div class="cl-stat-box">
+              <span>输入 / 输出 / 缓存命中</span>
+              <strong>${esc(fmtNum(promptTokens))} / ${esc(fmtNum(completionTokens))} / ${esc(fmtNum(cachedTokens))}</strong>
+              <small class="cl-hint">缓存命中率 ${esc(calcCacheHitPct(usage))}</small>
+            </div>
+            <div class="cl-stat-box">
+              <span>当前上下文水位</span>
+              <strong>${esc(fmtNum(estCtx))} / ${esc(fmtNum(ctxCap))}</strong>
+              <small class="cl-hint">已交接 ${usage.handoff_count || 0} 次</small>
+            </div>
+            <div class="cl-stat-box">
+              <span>LLM 调用次数</span>
+              <strong>${esc(fmtNum(llmCalls))}</strong>
+              <small class="cl-hint">单轮上限 ${budget.max_tokens_per_tick ? esc(fmtNum(budget.max_tokens_per_tick)) : "不限"}</small>
+            </div>
+            <div class="cl-stat-box">
+              <span>工具调用分类 (总计 ${esc(fmtNum(toolTotal))})</span>
+              <strong>成功 ${toolOk} · 失败 ${toolFailed}</strong>
+              <small class="cl-hint">拦截 ${toolBlocked} · 控制 ${toolControl}${budget.max_total_tool_calls ? ` · 上限 ${budget.max_total_tool_calls}` : ""}</small>
+            </div>
+          </div>
         </div>
 
         <!-- Steer -->
@@ -833,12 +918,16 @@ export function mountClassicView(store) {
                     .reverse()
                     .map(
                       (j) => `
-                  <div class="cl-file-row">
-                    <div>
-                      <code>${esc(j.tool_name || j.tool || "tool")}</code>
-                      <span class="cl-hint" style="margin-left:6px;">${esc(j.status || "-")} · ${esc(fmtTime(j.time))}</span>
+                  <div class="cl-audit-row">
+                    <div class="cl-audit-main">
+                      <div class="cl-audit-top">
+                        <code>${esc(j.tool_name || j.tool || "tool")}</code>
+                        ${renderJournalBadgesHtml(j)}
+                        <span class="cl-hint">${esc(fmtTime(j.time))}</span>
+                      </div>
+                      ${j.error_summary ? `<div class="cl-audit-err">${esc(j.error_summary)}</div>` : ""}
                     </div>
-                    <span class="cl-hint">${j.duration_ms ? `${j.duration_ms}ms` : ""}</span>
+                    <span class="cl-hint" style="flex-shrink:0;">${j.duration_ms ? `${j.duration_ms}ms` : ""}</span>
                   </div>
                 `
                     )
@@ -942,7 +1031,7 @@ export function mountClassicView(store) {
             </div>
             <div class="cl-actions">
               <button type="button" class="cl-btn" data-cleanup-scope="project_cache" data-project-id="${esc(project.project_id)}">清理项目缓存</button>
-              <button type="button" class="cl-btn cl-btn-danger" data-cleanup-scope="project" data-project-id="${esc(project.project_id)}">删除整个项目</button>
+              <button type="button" class="cl-btn cl-btn-danger" data-action="delete-project" data-project-id="${esc(project.project_id)}">删除整个项目</button>
             </div>
           </div>
         </div>
@@ -1010,9 +1099,15 @@ export function mountClassicView(store) {
           </div>
         </div>
 
+        <div class="cl-field">
+          <label for="ps-workspace-dir">主工作目录 (workspace_dir)</label>
+          <input id="ps-workspace-dir" type="text" class="cl-input mono" value="${esc(project.workspace_dir || "")}" placeholder="例如：D:\\workspace\\my-project（留空则使用会话默认工作区）" />
+          <div class="cl-hint">项目任务的默认执行根目录（cwd），优先于全局默认工作区。</div>
+        </div>
+
         <div class="cl-grid-2">
           <div class="cl-field">
-            <label for="ps-roots">授权工作目录 (每行一个路径)</label>
+            <label for="ps-roots">授权工作目录 (scope_roots，每行一个路径)</label>
             <textarea id="ps-roots" class="cl-textarea mono" rows="4" placeholder="/workspace/my-project">${esc((es.roots || []).join("\n"))}</textarea>
           </div>
           <div class="cl-field">
@@ -1049,6 +1144,14 @@ export function mountClassicView(store) {
           }
         </div>
       </form>
+
+      <div class="cl-card cl-danger-zone">
+        <div class="cl-card-title">
+          <span>危险操作</span>
+          <button type="button" class="cl-btn cl-btn-danger" data-action="delete-project" data-project-id="${esc(project.project_id)}">删除项目</button>
+        </div>
+        <p class="cl-hint" style="margin:0;">删除此项目及其关联的全部任务记录、工具日志与上下文归档；若有运行中的任务将先强制停止。</p>
+      </div>
     `;
   }
 
@@ -1078,8 +1181,16 @@ export function mountClassicView(store) {
     profileDraft.name = viewEl.querySelector("#prof-name")?.value.trim() || profileDraft.name;
     profileDraft.description = viewEl.querySelector("#prof-desc")?.value.trim() || "";
     profileDraft.permission_mode = viewEl.querySelector("#prof-mode")?.value || "standard";
+    profileDraft.approval_policy = viewEl.querySelector("#prof-approval-policy")?.value || "standard";
+    const coreToolsEl = viewEl.querySelector("#prof-core-tools-only");
+    if (coreToolsEl) profileDraft.core_tools_only = Boolean(coreToolsEl.checked);
+    const compactPersonaEl = viewEl.querySelector("#prof-compact-persona");
+    if (compactPersonaEl) profileDraft.compact_persona = Boolean(compactPersonaEl.checked);
+    const hostSkillsEl = viewEl.querySelector("#prof-include-host-skills");
+    if (hostSkillsEl) profileDraft.include_host_skills = Boolean(hostSkillsEl.checked);
     profileDraft.system_prompt = viewEl.querySelector("#prof-sys-prompt")?.value || "";
     profileDraft.task_prompt = viewEl.querySelector("#prof-task-prompt")?.value || "";
+    profileDraft.editable_guidance_prompt = viewEl.querySelector("#prof-editable-guidance")?.value || "";
     profileDraft.authorized_credentials = [...viewEl.querySelectorAll('input[name="prof-creds"]:checked')].map(
       (el) => el.value
     );
@@ -1279,6 +1390,7 @@ export function mountClassicView(store) {
                               <span class="profile-list-title">${esc(p.name)}</span>
                               ${p.is_default ? `<span class="profile-tag is-default">默认</span>` : ""}
                               <span class="profile-tag">${esc(profileModeBadgeLabel(p.permission_mode))}</span>
+                              <span class="profile-tag">${esc(approvalPolicyLabel(p.approval_policy))}</span>
                             </div>
                             <p class="profile-list-desc">${esc(descText)}</p>
                             <div class="profile-list-meta">
@@ -1355,7 +1467,7 @@ export function mountClassicView(store) {
               <span>1. 基础与权限</span>
               <button type="submit" class="cl-btn cl-btn-sm cl-btn-primary">保存方案</button>
             </div>
-            <div class="cl-grid-2">
+            <div class="cl-grid-3">
               <div class="cl-field">
                 <label for="prof-name">方案名称</label>
                 <input id="prof-name" type="text" class="cl-input" value="${esc(draft.name)}" required />
@@ -1368,10 +1480,44 @@ export function mountClassicView(store) {
                   <option value="full" ${draft.permission_mode === "full" ? "selected" : ""}>全权限 full</option>
                 </select>
               </div>
+              <div class="cl-field">
+                <label for="prof-approval-policy">审批流程策略 (approval_policy)</label>
+                <select id="prof-approval-policy" class="cl-select">
+                  <option value="lightweight" ${draft.approval_policy === "lightweight" ? "selected" : ""}>lightweight（轻量免打扰）</option>
+                  <option value="standard" ${(draft.approval_policy || "standard") === "standard" ? "selected" : ""}>standard（标准两阶段）</option>
+                  <option value="strict" ${draft.approval_policy === "strict" ? "selected" : ""}>strict（严格审批）</option>
+                </select>
+              </div>
             </div>
             <div class="cl-field">
               <label for="prof-desc">方案简介</label>
               <input id="prof-desc" type="text" class="cl-input" value="${esc(draft.description || "")}" placeholder="描述此方案适用的工作类型与边界..." />
+            </div>
+            <div class="cl-field" style="margin-bottom:0;">
+              <label>上下文瘦身与后台隔离</label>
+              <div class="cl-check-grid">
+                <label class="cl-check-card">
+                  <input id="prof-core-tools-only" type="checkbox" ${draft.core_tools_only !== false ? "checked" : ""} />
+                  <span>
+                    <strong>后台仅挂载工程核心工具</strong>
+                    <div class="cl-hint"><code>core_tools_only</code> · 默认开启，减少无关工具 schema 占用</div>
+                  </span>
+                </label>
+                <label class="cl-check-card">
+                  <input id="prof-compact-persona" type="checkbox" ${draft.compact_persona !== false ? "checked" : ""} />
+                  <span>
+                    <strong>后台精简人设</strong>
+                    <div class="cl-hint"><code>compact_persona</code> · 压缩日常 Persona 提示词体积</div>
+                  </span>
+                </label>
+                <label class="cl-check-card">
+                  <input id="prof-include-host-skills" type="checkbox" ${draft.include_host_skills ? "checked" : ""} />
+                  <span>
+                    <strong>注入宿主技能清单</strong>
+                    <div class="cl-hint"><code>include_host_skills</code> · 在后台系统提示词中附带宿主技能</div>
+                  </span>
+                </label>
+              </div>
             </div>
           </div>
 
@@ -1415,7 +1561,10 @@ export function mountClassicView(store) {
 
           <!-- 4. 方案提示词与默认授权密钥 -->
           <div class="cl-card">
-            <div class="cl-card-title"><span>4. 方案提示词与默认授权密钥</span></div>
+            <div class="cl-card-title">
+              <span>4. 方案提示词与默认授权密钥</span>
+              <button type="button" class="cl-btn cl-btn-sm" data-action="preview-system-prompt">查看实际拼装系统提示词预览</button>
+            </div>
             <div class="cl-grid-2">
               <div class="cl-field">
                 <label for="prof-sys-prompt">系统提示词 (system_prompt)</label>
@@ -1426,6 +1575,28 @@ export function mountClassicView(store) {
                 <textarea id="prof-task-prompt" class="cl-textarea" rows="3" placeholder="附加到任务目标后的工程规范...">${esc(draft.task_prompt || "")}</textarea>
               </div>
             </div>
+            <div class="cl-field">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;flex-wrap:wrap;">
+                <label for="prof-editable-guidance" style="margin:0;font-size:12px;font-weight:500;color:var(--ink);">可编辑软指引 (editable_guidance_prompt)</label>
+                <button type="button" class="cl-btn cl-btn-sm" data-action="reset-guidance-prompt">恢复默认</button>
+              </div>
+              <textarea id="prof-editable-guidance" class="cl-textarea mono" rows="5" placeholder="留空则使用系统默认软指引；点击「恢复默认」可填充默认文本进行微调...">${esc(draft.editable_guidance_prompt || "")}</textarea>
+              <div class="cl-hint" style="margin-top:4px;">控制隔离任务的工程行为准则与汇报方式，修改后可点击右上角预览完整拼装效果。</div>
+            </div>
+            ${
+              promptPreviewState && promptPreviewState.profileId === draft.profile_id
+                ? `<div id="prof-prompt-preview-box" class="cl-prompt-preview-box">
+                    <div class="cl-prompt-preview-head">
+                      <strong>实际拼装系统提示词预览</strong>
+                      <div class="cl-actions">
+                        <span class="cl-hint">${esc(fmtNum(promptPreviewState.chars || 0))} 字符 · 约 ${esc(fmtNum(promptPreviewState.estimated_tokens || 0))} tokens</span>
+                        <button type="button" class="cl-btn cl-btn-sm" data-action="close-prompt-preview">收起</button>
+                      </div>
+                    </div>
+                    <pre class="cl-json-pre">${esc(promptPreviewState.preview || "")}</pre>
+                  </div>`
+                : `<div id="prof-prompt-preview-box" hidden></div>`
+            }
             <div class="cl-field">
               <label>默认授权密钥（仅子进程环境变量注入）</label>
               ${
@@ -1662,6 +1833,10 @@ export function mountClassicView(store) {
           }
         </div>
 
+        <div class="vault-explainer">
+          专注于全局磁盘占用监控与批量缓存清理。提示：单个项目或任务的删除操作已统一移至「项目与任务」页面中直接执行。
+        </div>
+
         <div class="project-hero-strip">
           <div><strong>${st.total_projects || 0}</strong><span>项目数</span></div>
           <div><strong>${st.total_tasks || 0}</strong><span>任务记录</span></div>
@@ -1676,7 +1851,7 @@ export function mountClassicView(store) {
                 <th>任务数</th>
                 <th>缓存</th>
                 <th>总占用</th>
-                <th style="text-align:right;">清理</th>
+                <th style="text-align:right;">缓存清理</th>
               </tr>
             </thead>
             <tbody>
@@ -1692,7 +1867,6 @@ export function mountClassicView(store) {
                       <td>${esc(fmtBytes(r.bytes || 0))}</td>
                       <td style="text-align:right;white-space:nowrap;">
                         <button type="button" class="cl-btn cl-btn-sm" data-cleanup-scope="project_cache" data-project-id="${esc(r.project_id)}">清理缓存</button>
-                        <button type="button" class="cl-btn cl-btn-sm cl-btn-danger" data-cleanup-scope="project" data-project-id="${esc(r.project_id)}">删除项目</button>
                       </td>
                     </tr>
                   `
@@ -1781,6 +1955,54 @@ export function mountClassicView(store) {
       modalRoot.removeChild(modalRoot.firstChild);
       store.setModalOpen(false);
     }
+  }
+
+  function confirmDeleteTask(taskId) {
+    const task = store.getTask(taskId);
+    const isRunning = task?.status === "running";
+    const label = task?.goal ? `「${task.goal}」` : taskId;
+    const message = isRunning
+      ? "该任务仍在运行，确认后将先立即停止并删除其全部记录（包含消息、日志与上下文归档），此操作不可恢复。"
+      : `确认删除任务 ${label}？将永久删除其全部记录，此操作不可恢复。`;
+    showConfirmModal({
+      title: "删除任务",
+      message,
+      confirmLabel: isRunning ? "停止并删除" : "确认删除",
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await store.deleteTask(taskId, { forceStop: isRunning });
+          store.toast("任务已删除", "success");
+        } catch (err) {
+          store.toast(err.message, "error");
+        }
+      },
+    });
+  }
+
+  function confirmDeleteProject(projectId) {
+    const proj = store.getProject(projectId);
+    const pTasks = store.getTasksForProject(projectId);
+    const taskCount = pTasks.length;
+    const runningCount = pTasks.filter((t) => t.status === "running").length;
+    let message = `确认删除项目「${proj?.title || projectId}」？该项目下共有 ${taskCount} 个任务记录，删除后将不可恢复。`;
+    if (runningCount > 0) {
+      message += ` 其中有 ${runningCount} 个任务仍在运行，确认后将先立即停止这些任务并删除全部记录。`;
+    }
+    showConfirmModal({
+      title: "删除项目",
+      message,
+      confirmLabel: runningCount > 0 ? "停止并删除项目" : "确认删除项目",
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await store.deleteProject(projectId, { forceStop: runningCount > 0 });
+          store.toast("项目已删除", "success");
+        } catch (err) {
+          store.toast(err.message, "error");
+        }
+      },
+    });
   }
 
   function showConfirmModal({ title, message, confirmLabel = "确认", danger = true, onConfirm }) {
@@ -2677,7 +2899,14 @@ export function mountClassicView(store) {
         const profileTrigger = ev.target.closest(".profile-list-main[data-select-profile]");
         if (profileTrigger && !ev.target.closest(".profile-list-actions")) {
           profileDraftId = "";
+          promptPreviewState = null;
           store.selectProfile(profileTrigger.getAttribute("data-select-profile"));
+          return;
+        }
+        const projectCardTrigger = ev.target.closest("[data-open-project-card]");
+        if (projectCardTrigger) {
+          store.clearDirty();
+          store.openProject(projectCardTrigger.getAttribute("data-open-project-card"));
         }
         return;
       }
@@ -2686,6 +2915,14 @@ export function mountClassicView(store) {
       if (action === "back-projects") {
         store.clearDirty();
         store.navigate("projects", { projectId: "" });
+        return;
+      }
+      if (action === "delete-task") {
+        confirmDeleteTask(btn.dataset.taskId);
+        return;
+      }
+      if (action === "delete-project") {
+        confirmDeleteProject(btn.dataset.projectId);
         return;
       }
       if (action === "open-create-project") {
@@ -2764,7 +3001,46 @@ export function mountClassicView(store) {
       // Profiles actions
       if (action === "back-profiles") {
         profileDraftId = "";
+        promptPreviewState = null;
         store.selectProfile("");
+        return;
+      }
+      if (action === "reset-guidance-prompt" && profileDraft) {
+        syncDraftInputsFromDom();
+        const defPrompt = store.state.default_guidance_prompt || "";
+        profileDraft.editable_guidance_prompt = defPrompt;
+        const ta = viewEl.querySelector("#prof-editable-guidance");
+        if (ta) ta.value = defPrompt;
+        store.markDirty("profile");
+        store.toast(defPrompt ? "已填入默认软指引" : "后端暂未提供默认软指引文本", defPrompt ? "info" : "error");
+        return;
+      }
+      if (action === "preview-system-prompt" && profileDraft) {
+        syncDraftInputsFromDom();
+        try {
+          const res = await store.previewSystemPrompt({
+            profile_id: profileDraft.profile_id,
+            system_prompt: profileDraft.system_prompt || "",
+            task_prompt: profileDraft.task_prompt || "",
+            editable_guidance_prompt: profileDraft.editable_guidance_prompt || "",
+            compact_persona: profileDraft.compact_persona !== false,
+            include_host_skills: Boolean(profileDraft.include_host_skills),
+          });
+          promptPreviewState = {
+            profileId: profileDraft.profile_id,
+            preview: res.preview || "",
+            chars: Number(res.chars ?? (res.preview || "").length),
+            estimated_tokens: Number(res.estimated_tokens || 0),
+          };
+          render({ reason: "prompt-preview" });
+        } catch (err) {
+          store.toast(err.message || "预览拼装系统提示词失败", "error");
+        }
+        return;
+      }
+      if (action === "close-prompt-preview") {
+        promptPreviewState = null;
+        render({ reason: "prompt-preview-close" });
         return;
       }
       if (action === "create-profile") {
@@ -2909,6 +3185,7 @@ export function mountClassicView(store) {
       }
       if (btn.dataset.selectProfile) {
         profileDraftId = "";
+        promptPreviewState = null;
         store.selectProfile(btn.dataset.selectProfile);
         return;
       }
@@ -3040,7 +3317,15 @@ export function mountClassicView(store) {
       if (profileTrigger) {
         ev.preventDefault();
         profileDraftId = "";
+        promptPreviewState = null;
         store.selectProfile(profileTrigger.getAttribute("data-select-profile"));
+        return;
+      }
+      const projectCardTrigger = ev.target.closest("[data-open-project-card]");
+      if (projectCardTrigger) {
+        ev.preventDefault();
+        store.clearDirty();
+        store.openProject(projectCardTrigger.getAttribute("data-open-project-card"));
       }
     },
     { signal }
@@ -3067,6 +3352,7 @@ export function mountClassicView(store) {
             title: viewEl.querySelector("#ps-title")?.value.trim() || proj.title,
             category: viewEl.querySelector("#ps-category")?.value.trim() || "通用",
             profile_id: profileId,
+            workspace_dir: viewEl.querySelector("#ps-workspace-dir")?.value.trim() || "",
             execution_settings: {
               ...existingEs,
               roots: lines("#ps-roots"),

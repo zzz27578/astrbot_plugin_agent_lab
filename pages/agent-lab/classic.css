@@ -1,4 +1,4 @@
-/* Agent Lab v1.0.0 — Classic Cold-Minimalist WebUI */
+/* Agent Lab v1.1.0 — Classic Cold-Minimalist WebUI */
 :root {
   --bg: #ffffff;
   --rail: #fafafa;
@@ -1056,6 +1056,10 @@ textarea::placeholder {
   margin-bottom: 16px;
 }
 
+.project-hero-strip.project-hero-strip-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
 .project-hero-strip > div {
   padding: 12px 16px;
   border-right: 1px solid var(--line);
@@ -1112,6 +1116,45 @@ textarea::placeholder {
 .project-folder-card:hover {
   border-color: var(--line-strong);
   background: #fafafb;
+}
+
+.project-folder-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  cursor: pointer;
+}
+
+.project-folder-main:focus-visible {
+  outline: 2px solid #25272a;
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+
+.project-folder-usage {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.cl-proj-usage-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.cl-proj-usage-line code {
+  color: var(--ink);
+  font-size: 11.5px;
 }
 
 .project-folder-top {
@@ -1206,32 +1249,63 @@ textarea::placeholder {
   min-width: 0;
 }
 
+.cl-task-pill-wrap {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 310px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  overflow: hidden;
+  flex-shrink: 0;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.cl-task-pill-wrap:hover {
+  border-color: var(--line-strong);
+  background: var(--panel-2);
+}
+
+.cl-task-pill-wrap.active {
+  border-color: #25272a;
+  background: var(--panel-2);
+}
+
 .cl-task-pill {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  max-width: 280px;
-  padding: 6px 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg);
+  min-width: 0;
+  padding: 6px 8px 6px 10px;
+  border: 0;
+  background: transparent;
   color: var(--muted);
   text-align: left;
   white-space: nowrap;
+  flex: 1;
+}
+
+.cl-task-pill-wrap.active .cl-task-pill,
+.cl-task-pill-wrap:hover .cl-task-pill {
+  color: var(--ink);
+}
+
+.cl-task-pill-del {
+  border: 0;
+  border-left: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  padding: 0 8px;
+  cursor: pointer;
+  white-space: nowrap;
   flex-shrink: 0;
-  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+  transition: color 120ms ease, background-color 120ms ease;
 }
 
-.cl-task-pill:hover {
-  border-color: var(--line-strong);
-  background: var(--panel-2);
-  color: var(--ink);
-}
-
-.cl-task-pill.active {
-  border-color: #25272a;
-  background: var(--panel-2);
-  color: var(--ink);
+.cl-task-pill-del:hover {
+  color: var(--danger);
+  background: #fdf7f7;
 }
 
 .cl-task-pill-label {
@@ -1497,6 +1571,118 @@ textarea::placeholder {
   margin-top: 2px;
   font-size: 13.5px;
   color: var(--ink);
+}
+
+.cl-stat-box small {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+/* Audit Journal Badges & Rows */
+
+.cl-audit-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.cl-audit-row:last-child {
+  border-bottom: 0;
+}
+
+.cl-audit-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.cl-audit-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cl-audit-top code {
+  word-break: break-all;
+}
+
+.cl-audit-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cl-audit-badge.is-completed {
+  background: #f0f6f2;
+  border-color: #cfe3d6;
+  color: var(--green);
+}
+
+.cl-audit-badge.is-failed,
+.cl-audit-badge.is-denied {
+  background: #fdf7f7;
+  border-color: #ead0d0;
+  color: var(--danger);
+}
+
+.cl-audit-badge.is-blocked {
+  background: #fcf9ef;
+  border-color: #e6dab8;
+  color: #8a641b;
+}
+
+.cl-audit-badge.is-control {
+  background: #f2f4f7;
+  border-color: #d5dce4;
+  color: #3e4c5e;
+}
+
+.cl-audit-err {
+  margin-top: 4px;
+  padding: 4px 8px;
+  border-left: 2px solid #ead0d0;
+  background: #fdf8f8;
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.cl-danger-zone {
+  border-color: #ead0d0;
+  background: #fefcfc;
+}
+
+.cl-prompt-preview-box {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel-2);
+}
+
+.cl-prompt-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  font-size: 12.5px;
 }
 
 /* Collapsible <details> */
@@ -2422,7 +2608,8 @@ textarea::placeholder {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .project-hero-strip {
+  .project-hero-strip,
+  .project-hero-strip.project-hero-strip-4 {
     grid-template-columns: minmax(0, 1fr);
   }
 

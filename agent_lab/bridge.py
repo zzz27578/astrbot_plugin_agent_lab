@@ -1,4 +1,4 @@
-"""AstrBot bridge for Agent Lab v1.0.1.
+"""AstrBot bridge for Agent Lab v1.1.0.
 
 Handles:
 - Isolated per-task toolset construction (never mutating global ToolManager tools)
@@ -17,6 +17,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -39,16 +41,18 @@ from .guards import (
     format_persona_prompt,
     resolve_source_persona,
 )
-from .models import ApprovalRequest, Profile, TaskMeta, new_id, now_iso
+from .models import Profile, TaskMeta, UsageTotals, new_id, now_iso
 from .permissions import (
     CODE_TOOLS,
     CONTROL_TOOL_NAMES,
     DAILY_TOOL_NAMES,
     READ_TOOLS,
     WRITE_TOOLS,
+    _PYTHON_TOOLS,
+    _SHELL_TOOLS,
     _check_search_resource_safety,
+    _is_sensitive_path,
     assess_call,
-    call_signature,
     execution_roots,
     is_sensitive_path,
     matches_approved_call,
@@ -293,22 +297,170 @@ def _is_safe_planning_tool(tool: Any, profile: Profile) -> bool:
     return not any(h in lower for h in mutating_hints)
 
 
-def _normalize_control_schemas() -> dict[str, dict[str, Any]]:
-    """Support both dict and list forms of TASK_CONTROL_TOOL_SCHEMAS."""
-    out: dict[str, dict[str, Any]] = {}
-    if isinstance(TASK_CONTROL_TOOL_SCHEMAS, dict):
-        for name, schema in TASK_CONTROL_TOOL_SCHEMAS.items():
-            if isinstance(schema, dict):
-                out[str(name)] = schema
-    elif isinstance(TASK_CONTROL_TOOL_SCHEMAS, (list, tuple)):
-        for item in TASK_CONTROL_TOOL_SCHEMAS:
-            if not isinstance(item, dict):
-                continue
-            fn = item.get("function") if isinstance(item.get("function"), dict) else item
-            name = str(fn.get("name") or item.get("name") or "").strip()
-            if name:
-                out[name] = fn
-    return out
+_CORE_TOOL_PREFIXES = (
+    "astrbot_file_",
+    "astrbot_grep",
+    "astrbot_list_",
+    "astrbot_find_",
+    "astrbot_execute_",
+    "file_",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "grep",
+    "glob",
+    "list_dir",
+    "shell",
+    "python",
+    "bash",
+    "run_command",
+)
+
+_RETRY_BACKOFF_SECONDS = (1.0, 2.0)
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 422})
+_TOOL_ERROR_PREFIX_RE = re.compile(
+    r"^(?:Error reading file:|Error editing file:|Error writing file:|Command completed with exit code [1-9]\d*)",
+    re.MULTILINE,
+)
+_TOOL_ERROR_JSON_RE = re.compile(r'"status"\s*:\s*"failed"')
+_TOOL_ERROR_BODY_RE = re.compile(
+    r"(?:Traceback \(most recent call last\):|ModuleNotFoundError:|FileNotFoundError:|\[Errno |FAILED \()",
+)
+
+
+def _is_core_engineering_tool(tool_name: str) -> bool:
+    name = str(tool_name or "").strip()
+    if not name:
+        return False
+    if name in READ_TOOLS or name in WRITE_TOOLS or name in CODE_TOOLS:
+        return True
+    return name.lower().startswith(_CORE_TOOL_PREFIXES)
+
+
+def _first_line_summary(text: str, limit: int = 200) -> str:
+    for line in str(text or "").splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned[:limit]
+    return str(text or "").strip()[:limit]
+
+
+def _detect_tool_text_error(text: str) -> tuple[bool, str]:
+    """Detect non-isError failure strings emitted by AstrBot computer tools."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False, ""
+    if _TOOL_ERROR_PREFIX_RE.search(raw) or _TOOL_ERROR_JSON_RE.search(raw):
+        return True, _first_line_summary(raw, 200)
+    match = _TOOL_ERROR_BODY_RE.search(raw)
+    if match:
+        # Prefer the line containing the matched error marker if it's more specific.
+        for line in raw.splitlines():
+            if match.group(0) in line:
+                return True, line.strip()[:200]
+        return True, _first_line_summary(raw, 200)
+    return False, ""
+
+
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    """Return True only for transient upstream network/timeout/rate-limit/5xx errors."""
+    if isinstance(exc, (BudgetExceeded, ExecutionStopped, OperationBlocked, asyncio.CancelledError)):
+        return False
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is not None:
+        try:
+            code = int(status)
+        except (TypeError, ValueError):
+            code = 0
+        if code in _NON_RETRYABLE_HTTP_STATUSES:
+            return False
+        if code in _TRANSIENT_HTTP_STATUSES:
+            return True
+
+    if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError)):
+        return True
+
+    cls_name = type(exc).__name__.lower()
+    if any(
+        tok in cls_name
+        for tok in (
+            "apiconnectionerror",
+            "apitimeouterror",
+            "ratelimiterror",
+            "serviceunavailableerror",
+            "internalservererror",
+            "connecterror",
+            "readtimeout",
+            "writetimeout",
+            "pooltimeout",
+            "remoteprotocolerror",
+            "serverdisconnectederror",
+        )
+    ):
+        return True
+
+    msg = str(exc or "").lower()
+    if any(tok in msg for tok in ("400", "401", "403", "invalid_api_key", "unauthorized", "forbidden")):
+        return False
+    return any(
+        tok in msg
+        for tok in (
+            "429",
+            "502",
+            "503",
+            "504",
+            "rate limit",
+            "too many requests",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "timed out",
+            "connection reset",
+            "connection aborted",
+            "connection refused",
+        )
+    )
+
+
+def _merge_usage_totals(dst: UsageTotals, src: UsageTotals) -> bool:
+    """Merge newer/larger counters and non-zero gauges from src into dst."""
+    changed = False
+    for f in (
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "input_uncached_tokens",
+        "llm_calls",
+        "unreported_calls",
+        "tool_calls",
+        "tool_calls_ok",
+        "tool_calls_failed",
+        "tool_calls_blocked",
+        "tool_calls_control",
+        "ticks_used",
+        "handoff_count",
+    ):
+        cur = int(getattr(dst, f) or 0)
+        incoming = int(getattr(src, f) or 0)
+        if incoming > cur:
+            setattr(dst, f, incoming)
+            changed = True
+    for g in (
+        "last_context_chars",
+        "last_estimated_tokens",
+        "last_handoff_chars",
+        "last_handoff_tokens",
+    ):
+        cur = int(getattr(dst, g) or 0)
+        incoming = int(getattr(src, g) or 0)
+        if incoming > 0 and incoming != cur:
+            setattr(dst, g, incoming)
+            changed = True
+    return changed
 
 
 def _sanitize_complete_groups(messages: list[Any]) -> list[dict[str, Any]]:
@@ -362,28 +514,6 @@ def _sanitize_complete_groups(messages: list[Any]) -> list[dict[str, Any]]:
     return serialized
 
 
-def _call_truncate(text: str, cap_bytes: int, saved_path: Path) -> str:
-    try:
-        sig = inspect.signature(truncate_tool_output)
-        params = list(sig.parameters.keys())
-        kwargs: dict[str, Any] = {}
-        if "cap_bytes" in params:
-            kwargs["cap_bytes"] = cap_bytes
-        elif "max_bytes" in params:
-            kwargs["max_bytes"] = cap_bytes
-        elif "limit_bytes" in params:
-            kwargs["limit_bytes"] = cap_bytes
-        if "saved_path" in params:
-            kwargs["saved_path"] = str(saved_path)
-        elif "overflow_path" in params:
-            kwargs["overflow_path"] = str(saved_path)
-        elif "file_path" in params:
-            kwargs["file_path"] = str(saved_path)
-        return str(truncate_tool_output(text, **kwargs))
-    except TypeError:
-        return str(truncate_tool_output(text, cap_bytes))
-
-
 # ── MeteredProvider ──────────────────────────────────────────────────────────
 
 class MeteredProvider:
@@ -429,19 +559,25 @@ class MeteredProvider:
         if usage is None:
             self._task.usage.unreported_calls += 1
             prompt_toks = 0
+            cached_toks = 0
+            uncached_toks = 0
             comp_toks = 0
             total_toks = 0
         else:
-            prompt_toks = int(getattr(usage, "input", 0) or (
-                int(getattr(usage, "input_other", 0) or 0)
-                + int(getattr(usage, "input_cached", 0) or 0)
-            ))
+            cached_toks = max(0, int(getattr(usage, "input_cached", 0) or 0))
+            input_other = max(0, int(getattr(usage, "input_other", 0) or 0))
+            prompt_toks = int(getattr(usage, "input", 0) or (input_other + cached_toks))
+            uncached_toks = max(0, prompt_toks - cached_toks)
             comp_toks = int(getattr(usage, "output", 0) or 0)
             total_toks = int(getattr(usage, "total", 0) or (prompt_toks + comp_toks))
             self._task.usage.prompt_tokens += prompt_toks
+            self._task.usage.cached_tokens += cached_toks
+            self._task.usage.input_uncached_tokens += uncached_toks
             self._task.usage.completion_tokens += comp_toks
             self._task.usage.total_tokens += total_toks
             self._tick_tokens += total_toks
+            if prompt_toks > 0:
+                self._task.usage.last_estimated_tokens = prompt_toks
 
         self._store.append_event(
             self._task.umo,
@@ -449,6 +585,8 @@ class MeteredProvider:
             "usage",
             {
                 "prompt_tokens": prompt_toks,
+                "cached_tokens": cached_toks,
+                "input_uncached_tokens": uncached_toks,
                 "completion_tokens": comp_toks,
                 "total_tokens": total_toks,
                 "tick_tokens": self._tick_tokens,
@@ -467,15 +605,54 @@ class MeteredProvider:
 
     async def text_chat(self, *args: Any, **kwargs: Any) -> Any:
         self._check_budget_before()
-        resp = await self._provider.text_chat(*args, **kwargs)
-        self._record_response_usage(resp)
-        return resp
+        last_exc: Exception | None = None
+        for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+            if attempt > 0:
+                if self._store.is_ended(self._task.task_id):
+                    raise ExecutionStopped("任务已结束。")
+                await asyncio.sleep(_RETRY_BACKOFF_SECONDS[attempt - 1])
+            try:
+                resp = await self._provider.text_chat(*args, **kwargs)
+                self._record_response_usage(resp)
+                return resp
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= len(_RETRY_BACKOFF_SECONDS) or not _is_transient_llm_error(exc):
+                    raise
+                logger.warning(
+                    "[AgentLab] Transient LLM error (attempt %d/%d, task=%s): %r",
+                    attempt + 1,
+                    len(_RETRY_BACKOFF_SECONDS) + 1,
+                    self._task.task_id,
+                    exc,
+                )
+        assert last_exc is not None
+        raise last_exc
 
     async def text_chat_stream(self, *args: Any, **kwargs: Any):
         self._check_budget_before()
-        async for chunk in self._provider.text_chat_stream(*args, **kwargs):
-            self._record_response_usage(chunk)
-            yield chunk
+        for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+            if attempt > 0:
+                if self._store.is_ended(self._task.task_id):
+                    raise ExecutionStopped("任务已结束。")
+                await asyncio.sleep(_RETRY_BACKOFF_SECONDS[attempt - 1])
+            yielded_any = False
+            try:
+                async for chunk in self._provider.text_chat_stream(*args, **kwargs):
+                    yielded_any = True
+                    self._record_response_usage(chunk)
+                    yield chunk
+                return
+            except Exception as exc:
+                if yielded_any or attempt >= len(_RETRY_BACKOFF_SECONDS) or not _is_transient_llm_error(exc):
+                    raise
+                logger.warning(
+                    "[AgentLab] Transient LLM stream error (attempt %d/%d, task=%s): %r",
+                    attempt + 1,
+                    len(_RETRY_BACKOFF_SECONDS) + 1,
+                    self._task.task_id,
+                    exc,
+                )
 
 
 # ── Custom Runner Executor & Hooks ───────────────────────────────────────────
@@ -1003,6 +1180,7 @@ class AstrBotBridge:
         self._last_progress_sent: dict[str, float] = {}
         self._turn_fences: dict[str, tuple[int, int]] = {}
         self._active_runners: dict[str, Any] = {}
+        self._active_tasks: dict[str, TaskMeta] = {}
 
     # ── Outbound Messaging ───────────────────────────────────────────────────
 
@@ -1111,28 +1289,45 @@ class AstrBotBridge:
 
         if event is None:
             event = SimpleNamespace(unified_msg_origin=task.umo)
+        ctx_wrapper: Any = None
         if _AstrContextWrapper is not None and _AstrAgentContext is not None:
-            ctx_wrapper: Any = _AstrContextWrapper(
-                context=_AstrAgentContext(context=ctx, event=event)
-            )
-        else:
+            try:
+                ctx_wrapper = _AstrContextWrapper(
+                    context=_AstrAgentContext(context=ctx, event=event)
+                )
+            except Exception:
+                ctx_wrapper = None
+        if ctx_wrapper is None:
             ctx_wrapper = SimpleNamespace(
                 context=SimpleNamespace(context=ctx, event=event)
             )
 
         try:
             resolved_path = await workspace_root_for_context(ctx_wrapper)
-            resolved = str(Path(resolved_path).resolve(strict=False))
+            host_ws = str(Path(resolved_path).resolve(strict=False))
         except Exception:
             return task
 
-        changed = (
-            task.session_workspace_root != resolved
-            or task.execution_cwd != resolved
-        )
+        changed = task.session_workspace_root != host_ws
+        task.session_workspace_root = host_ws
+
+        if not task.execution_cwd:
+            configured_roots = [
+                str(r).strip()
+                for r in (
+                    list(task.authorized_scope_roots or [])
+                    + list(task.execution_settings.roots if task.execution_settings else [])
+                )
+                if str(r).strip()
+            ]
+            if configured_roots:
+                task.execution_cwd = str(Path(configured_roots[0]).resolve(strict=False))
+                changed = True
+            elif not any(str(r).strip() for r in (task.scope_roots or [])):
+                task.execution_cwd = host_ws
+                changed = True
+
         if changed:
-            task.session_workspace_root = resolved
-            task.execution_cwd = resolved
             self.engine.store.save_task(task)
         return task
 
@@ -1198,16 +1393,27 @@ class AstrBotBridge:
         toolset: Any = _AstrToolSet() if _AstrToolSet is not None else _CompatToolSet()
 
         # 1. Add the 5 compact control tools bound to TASK_CONTROL_TOOL_SCHEMAS
-        schemas = _normalize_control_schemas()
         for cname in CONTROL_TOOL_NAMES:
-            schema = schemas.get(cname, {"name": cname, "description": cname, "parameters": {"type": "object", "properties": {}}})
+            schema = TASK_CONTROL_TOOL_SCHEMAS.get(
+                cname,
+                {"name": cname, "description": cname, "parameters": {"type": "object", "properties": {}}},
+            )
             toolset.add_tool(self._build_control_tool(cname, schema))
 
         # 2. Add cloned host/plugin tools with strict filtering
         blacklist = {str(x).strip() for x in (profile.plugin_blacklist or []) if str(x).strip()}
         disabled = {str(x).strip() for x in (profile.disabled_tools or []) if str(x).strip()}
         enabled = {str(x).strip() for x in (profile.enabled_tools or []) if str(x).strip()}
-        readonly_mode = task.phase == "planning" or task.execution_settings.mode == "readonly"
+        core_tools_only = bool(getattr(profile, "core_tools_only", True))
+        approval_policy = str(getattr(profile, "approval_policy", "standard") or "standard").strip().lower()
+        keep_stable_lightweight = (
+            approval_policy == "lightweight"
+            and profile.permission_mode != "readonly"
+            and task.execution_settings.mode != "readonly"
+        )
+        readonly_mode = task.execution_settings.mode == "readonly" or (
+            task.phase == "planning" and not keep_stable_lightweight
+        )
 
         for raw_tool in self._collect_host_tools(task, event):
             tname = str(getattr(raw_tool, "name", "") or "").strip()
@@ -1219,7 +1425,10 @@ class AstrBotBridge:
                 continue
             if tname in disabled:
                 continue
-            if enabled and tname not in enabled:
+            if core_tools_only:
+                if not (_is_core_engineering_tool(tname) or tname in enabled):
+                    continue
+            elif enabled and tname not in enabled:
                 continue
             if blacklist:
                 plug = _tool_plugin_id(raw_tool, self.engine.context)
@@ -1246,148 +1455,241 @@ class AstrBotBridge:
         task: TaskMeta,
         event: Any,
     ) -> dict[str, Any]:
+        store = self.engine.store
         args = dict(arguments or {})
-        if tool_name == "task_plan":
-            res = await self.engine.submit_plan(
-                task.task_id,
-                args.get("steps") or [],
-                goal=str(args.get("goal") or ""),
-                completion_conditions=args.get("completion_conditions"),
-                scope_roots=args.get("scope_roots"),
-                remove_constraints=args.get("remove_constraints"),
-                constraints=args.get("constraints"),
-                summary=str(args.get("summary") or ""),
-                completed_step=str(args.get("completed_step") or ""),
-                message=str(args.get("message") or ""),
-                event=event,
-            )
-            return res
+        call_id = new_id("call")
+        safe_args = store.redact_secrets(args)
+        active_task = self._active_tasks.get(task.task_id)
 
-        if tool_name == "task_ask":
-            return await self.engine.ask_question(
-                task.task_id,
-                question=str(args.get("question") or ""),
-                options=args.get("options"),
-                recommendation=str(args.get("recommendation") or ""),
-                event=event,
-            )
-
-        if tool_name == "task_approve":
-            operation = str(args.get("operation") or "").strip()
-            raw_calls = args.get("calls")
-            if raw_calls is None and args.get("operations_json") is not None:
-                ops_raw = args.get("operations_json")
-                if isinstance(ops_raw, str):
-                    try:
-                        raw_calls = json.loads(ops_raw)
-                    except json.JSONDecodeError:
-                        raw_calls = None
-                elif isinstance(ops_raw, list):
-                    raw_calls = ops_raw
-            if isinstance(raw_calls, list) and len(raw_calls) > 0:
-                calls = raw_calls
-            else:
-                calls = [
-                    {
-                        "tool_name": "manual_operation",
-                        "arguments": {"operation": operation or "manual_confirmation"},
-                    }
-                ]
-            return await self.engine.request_approval(
-                task.task_id,
-                operation=operation,
-                reason=str(args.get("reason") or ""),
-                impact=str(args.get("impact") or ""),
-                rollback=str(args.get("rollback") or ""),
-                calls=calls,
-                message=str(args.get("message") or ""),
-                event=event,
-            )
-
-        if tool_name == "task_finish":
-            summary = str(args.get("final_summary") or args.get("summary") or "")
-            return await self.engine.finish_task(
-                task.task_id,
-                summary,
-                message=str(args.get("message") or ""),
-                event=event,
-            )
-
-        # 5th control tool (status / progress / read_result / etc.)
-        if tool_name in {"task_read_result", "task_read_output", "task_tool_result"}:
-            call_id = str(args.get("call_id") or "")
-            rel = str(args.get("rel_path") or "")
-            if not rel and call_id:
-                rel = f"sessions"
-                path = self.engine.store.task_tool_results_dir(task.umo, task.task_id) / f"{call_id}.txt"
-                rel = str(path.relative_to(self.engine.store.root)).replace("\\", "/")
-            max_bytes = int(args.get("max_bytes") or 24_576)
-            return self.engine.store.read_task_record_preview(rel, max_bytes=max_bytes)
-
-        if tool_name in {"task_progress", "task_update", "task_step", "task_note", "task_report"}:
-            summary = str(args.get("summary") or args.get("current_summary") or "").strip()
-            step_id = str(args.get("step_id") or args.get("current_step_id") or "").strip()
-            next_step_id = str(args.get("next_step_id") or "").strip()
-            step_status = str(args.get("status") or "").strip().lower()
-            msg = str(args.get("message") or "").strip()
-
-            prev_stage = ""
-            for st in task.steps:
-                if st.id == (task.current_step_id or step_id):
-                    prev_stage = st.stage
-                    break
-
-            if summary:
-                task.current_summary = summary[:2000]
-            if step_id:
-                task.current_step_id = step_id
-                for st in task.steps:
-                    if st.id == step_id:
-                        if step_status in {"pending", "running", "completed", "skipped"}:
-                            st.status = step_status
-                        elif st.status == "pending":
-                            st.status = "running"
-                        if summary:
-                            st.summary = summary[:500]
-            if next_step_id:
-                task.current_step_id = next_step_id
-                for st in task.steps:
-                    if st.id == next_step_id:
-                        if st.status == "pending":
-                            st.status = "running"
-                        if prev_stage and st.stage and st.stage != prev_stage:
-                            cstate = dict(task.continuity_state or {})
-                            cstate["pending_reason"] = "stage_changed"
-                            task.continuity_state = cstate
-                        break
-            elif step_status == "completed" and prev_stage:
-                stage_open = any(
-                    st.stage == prev_stage and st.status not in {"completed", "skipped"}
-                    for st in task.steps
-                )
-                if not stage_open:
-                    cstate = dict(task.continuity_state or {})
-                    cstate["pending_reason"] = "stage_completed"
-                    task.continuity_state = cstate
-
-            self.engine.store.save_task(task)
-            if msg:
-                await self.send_dm(task.umo, msg, kind="progress", task_id=task.task_id)
-            return {
-                "ok": True,
-                "task_id": task.task_id,
-                "phase": task.phase,
-                "current_step_id": task.current_step_id,
-                "current_summary": task.current_summary,
+        def _log_control(ok: bool, err: str = "") -> None:
+            payload: dict[str, Any] = {
+                "call_id": call_id,
+                "tool": tool_name,
+                "args": safe_args,
+                "category": "control",
+                "status": "completed" if ok else "failed",
+                "step_id": task.current_step_id,
+                "plan_version": task.version,
             }
+            if not ok and err:
+                payload["error_summary"] = err[:200]
+            store.append_event(
+                task.umo,
+                task.task_id,
+                "journal",
+                payload,
+                allow_terminal=(tool_name == "task_finish"),
+            )
 
-        # Default fallback for status/info inspection tools
-        detail = self.engine.task_detail(task.task_id)
-        return {
-            "ok": True,
-            "meta": detail.get("meta"),
-            "unknown_calls": detail.get("unknown_calls"),
-        }
+        def _bump_control_usage(*, persist: bool = True) -> None:
+            if active_task is not None:
+                active_task.usage.tool_calls += 1
+                active_task.usage.tool_calls_control += 1
+            if persist and not store.is_ended(task.task_id):
+                fresh = store.find_task_by_id(task.task_id)
+                if fresh and not fresh.is_terminal():
+                    fresh.usage.tool_calls += 1
+                    fresh.usage.tool_calls_control += 1
+                    if active_task is not None:
+                        _merge_usage_totals(fresh.usage, active_task.usage)
+                    store.save_task(fresh)
+
+        try:
+            if tool_name == "task_plan":
+                res = await self.engine.submit_plan(
+                    task.task_id,
+                    args.get("steps") or [],
+                    goal=str(args.get("goal") or ""),
+                    completion_conditions=args.get("completion_conditions"),
+                    scope_roots=args.get("scope_roots"),
+                    remove_constraints=args.get("remove_constraints"),
+                    constraints=args.get("constraints"),
+                    summary=str(args.get("summary") or ""),
+                    completed_step=str(args.get("completed_step") or ""),
+                    message=str(args.get("message") or ""),
+                    event=event,
+                )
+                if isinstance(res, dict) and res.get("auto_approved"):
+                    fresh_plan = store.find_task_by_id(task.task_id)
+                    if (
+                        fresh_plan is not None
+                        and not store.is_ended(task.task_id)
+                        and fresh_plan.status == "running"
+                    ):
+                        fence = self._turn_fences.get(task.task_id)
+                        if fence is not None and fresh_plan.input_revision == fence[1]:
+                            self._turn_fences[task.task_id] = (
+                                fresh_plan.authorization_version,
+                                fence[1],
+                            )
+                        task = fresh_plan
+                        if active_task is not None:
+                            active_task.phase = fresh_plan.phase
+                            active_task.version = fresh_plan.version
+                            active_task.approved_version = fresh_plan.approved_version
+                            active_task.authorization_version = fresh_plan.authorization_version
+                            active_task.authorized_scope_roots = list(fresh_plan.authorized_scope_roots)
+                            active_task.scope_roots = list(fresh_plan.scope_roots)
+            elif tool_name == "task_ask":
+                res = await self.engine.ask_question(
+                    task.task_id,
+                    question=str(args.get("question") or ""),
+                    options=args.get("options"),
+                    recommendation=str(args.get("recommendation") or args.get("context") or ""),
+                    event=event,
+                )
+            elif tool_name == "task_approve":
+                operation = str(args.get("operation") or args.get("summary") or "").strip()
+                raw_calls = args.get("calls")
+                if raw_calls is None and args.get("operations_json") is not None:
+                    ops_raw = args.get("operations_json")
+                    if isinstance(ops_raw, str):
+                        try:
+                            raw_calls = json.loads(ops_raw)
+                        except json.JSONDecodeError:
+                            raw_calls = None
+                    elif isinstance(ops_raw, list):
+                        raw_calls = ops_raw
+                if isinstance(raw_calls, list) and len(raw_calls) > 0:
+                    calls = raw_calls
+                elif args.get("tool_name"):
+                    calls = [
+                        {
+                            "tool_name": str(args.get("tool_name") or "").strip(),
+                            "arguments": dict(args.get("arguments") or {})
+                            if isinstance(args.get("arguments"), dict)
+                            else {},
+                        }
+                    ]
+                else:
+                    calls = [
+                        {
+                            "tool_name": "manual_operation",
+                            "arguments": {"operation": operation or "manual_confirmation"},
+                        }
+                    ]
+                res = await self.engine.request_approval(
+                    task.task_id,
+                    operation=operation,
+                    reason=str(args.get("reason") or ""),
+                    impact=str(args.get("impact") or ""),
+                    rollback=str(args.get("rollback") or ""),
+                    calls=calls,
+                    message=str(args.get("message") or ""),
+                    event=event,
+                )
+            elif tool_name == "task_finish":
+                _bump_control_usage(persist=False)
+                summary = str(args.get("final_summary") or args.get("summary") or "")
+                res = await self.engine.finish_task(
+                    task.task_id,
+                    summary,
+                    message=str(args.get("message") or ""),
+                    usage=active_task.usage if active_task is not None else None,
+                    event=event,
+                )
+                ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
+                err = ""
+                if not ok and isinstance(res, dict):
+                    gaps = res.get("gaps") or []
+                    err = str(res.get("error") or ("; ".join(str(g) for g in gaps) if gaps else ""))
+                _log_control(ok, err)
+                if not ok:
+                    _bump_control_usage(persist=True)
+                    return res
+                return {"ok": True, "ended": True, "status": "completed"}
+            elif tool_name in {"task_read_result", "task_read_output", "task_tool_result"}:
+                cid = str(args.get("call_id") or "")
+                rel = str(args.get("rel_path") or "")
+                if not rel and cid:
+                    path = store.task_tool_results_dir(task.umo, task.task_id) / f"{cid}.txt"
+                    rel = str(path.relative_to(store.root)).replace("\\", "/")
+                max_bytes = int(args.get("max_bytes") or 24_576)
+                res = store.read_task_record_preview(rel, max_bytes=max_bytes)
+            elif tool_name in {"task_progress", "task_update", "task_step", "task_note", "task_report"}:
+                summary = str(args.get("summary") or args.get("current_summary") or "").strip()
+                step_id = str(args.get("step_id") or args.get("current_step_id") or "").strip()
+                next_step_id = str(args.get("next_step_id") or "").strip()
+                step_status = str(args.get("status") or "").strip().lower()
+                mapped_status = "completed" if step_status == "done" else step_status
+                msg = str(args.get("message") or "").strip()
+
+                prev_stage = ""
+                stage_lookup_id = step_id or task.current_step_id
+                for st in task.steps:
+                    if st.id == stage_lookup_id:
+                        prev_stage = st.stage
+                        break
+
+                if summary:
+                    task.current_summary = summary[:2000]
+                if step_id:
+                    task.current_step_id = step_id
+                    for st in task.steps:
+                        if st.id == step_id:
+                            if mapped_status in {"pending", "running", "completed", "skipped", "failed"}:
+                                st.status = mapped_status
+                            elif st.status == "pending":
+                                st.status = "running"
+                            if summary:
+                                st.summary = summary[:500]
+
+                step_finished = step_status in {"done", "completed", "skipped"}
+                if step_finished and next_step_id and next_step_id != step_id:
+                    task.current_step_id = next_step_id
+                    for st in task.steps:
+                        if st.id == next_step_id:
+                            if st.status == "pending":
+                                st.status = "running"
+                            if prev_stage and st.stage and st.stage != prev_stage:
+                                cstate = dict(task.continuity_state or {})
+                                cstate["pending_reason"] = "stage_changed"
+                                task.continuity_state = cstate
+                            break
+                elif step_finished and prev_stage:
+                    stage_open = any(
+                        st.stage == prev_stage and st.status not in {"completed", "skipped"}
+                        for st in task.steps
+                    )
+                    if not stage_open:
+                        cstate = dict(task.continuity_state or {})
+                        cstate["pending_reason"] = "stage_completed"
+                        task.continuity_state = cstate
+
+                task.usage.tool_calls += 1
+                task.usage.tool_calls_control += 1
+                if active_task is not None:
+                    active_task.usage.tool_calls += 1
+                    active_task.usage.tool_calls_control += 1
+                    _merge_usage_totals(task.usage, active_task.usage)
+                    active_task.continuity_state = dict(task.continuity_state or {})
+
+                store.save_task(task)
+                if msg:
+                    await self.send_dm(task.umo, msg, kind="progress", task_id=task.task_id)
+                res = {
+                    "ok": True,
+                    "current_step_id": task.current_step_id,
+                }
+                _log_control(True)
+                return res
+            else:
+                detail = self.engine.task_detail(task.task_id)
+                res = {
+                    "ok": True,
+                    "meta": detail.get("meta"),
+                    "unknown_calls": detail.get("unknown_calls"),
+                }
+        except Exception as exc:
+            _log_control(False, str(exc))
+            _bump_control_usage(persist=(tool_name != "task_finish"))
+            raise
+
+        ok = bool(res.get("ok", True)) if isinstance(res, dict) else True
+        err = str(res.get("error") or "") if isinstance(res, dict) and not ok else ""
+        _log_control(ok, err)
+        _bump_control_usage(persist=True)
+        return res
 
     # ── Tool Invocation Pipeline ─────────────────────────────────────────────
 
@@ -1412,53 +1714,154 @@ class AstrBotBridge:
         self, task: TaskMeta, tool_name: str, arguments: dict[str, Any]
     ) -> bool:
         matched = matches_approved_call(task, tool_name, arguments)
-        if not matched:
+        if not isinstance(matched, tuple) or len(matched) != 2:
             return False
 
-        consumed_any = False
-        if isinstance(matched, tuple) and len(matched) == 2:
-            apr_id, call_idx = matched
-            for appr in task.approvals:
-                if appr.approval_id == apr_id and 0 <= call_idx < len(appr.calls):
-                    appr.calls[call_idx]["execution_status"] = "consumed"
-                    appr.calls[call_idx]["status"] = "consumed"
-                    consumed_any = True
-                    if all(
-                        c.get("execution_status", c.get("status", "pending")) not in {"", "pending", None}
-                        for c in appr.calls
-                    ):
-                        appr.status = "consumed"
-                    break
+        apr_id, call_idx = matched
+        for appr in task.approvals:
+            if appr.approval_id == apr_id and 0 <= call_idx < len(appr.calls):
+                appr.calls[call_idx]["execution_status"] = "consumed"
+                appr.calls[call_idx]["status"] = "consumed"
+                if all(
+                    c.get("execution_status", c.get("status", "pending")) not in {"", "pending", None}
+                    for c in appr.calls
+                ):
+                    appr.status = "consumed"
+                self.engine.store.save_task(task)
+                return True
+        return False
 
-        if not consumed_any:
-            workspace = task.session_workspace_root or task.execution_cwd or ""
-            sig = call_signature(tool_name, arguments, workspace, task.version)
-            for appr in task.approvals:
-                if appr.approval_type != "tool_batch" or appr.status != "approved":
-                    continue
-                for call_spec in appr.calls:
-                    if call_spec.get("execution_status", call_spec.get("status", "pending")) not in {"", "pending", None}:
-                        continue
-                    cname = str(call_spec.get("tool_name") or call_spec.get("tool") or call_spec.get("name") or "")
-                    cargs = call_spec.get("arguments") or call_spec.get("args") or {}
-                    cws = appr.workspace_root or workspace
-                    csig = call_spec.get("signature") or call_spec.get("call_signature") or call_signature(cname, cargs, cws, appr.plan_version)
-                    if csig == sig:
-                        call_spec["execution_status"] = "consumed"
-                        call_spec["status"] = "consumed"
-                        consumed_any = True
-                        break
-                if consumed_any:
-                    if all(
-                        c.get("execution_status", c.get("status", "pending")) not in {"", "pending", None}
-                        for c in appr.calls
-                    ):
-                        appr.status = "consumed"
-                    break
+    def _active_base_cwd(self, task: TaskMeta) -> str:
+        if task.execution_cwd:
+            return task.execution_cwd
+        roots = execution_roots(task)
+        if roots:
+            return roots[0]
+        return task.session_workspace_root or ""
 
-        if consumed_any:
-            self.engine.store.save_task(task)
-        return True
+    @staticmethod
+    def _tool_accepts_param(
+        tool: Any, param_name: str, *, allow_var_kw: bool = False
+    ) -> bool:
+        props = (getattr(tool, "parameters", None) or {}).get("properties") or {}
+        if isinstance(props, dict) and param_name in props:
+            return True
+        fn = getattr(tool, "handler", None) or getattr(tool, "call", None) or getattr(tool, "run", None)
+        if callable(fn):
+            try:
+                sig = inspect.signature(fn)
+                if param_name in sig.parameters:
+                    return True
+                if allow_var_kw and any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    return True
+            except (TypeError, ValueError):
+                return False
+        return False
+
+    def _align_tool_args_cwd(
+        self,
+        tool: Any,
+        tool_name: str,
+        exec_args: dict[str, Any],
+        task: TaskMeta,
+        base_cwd: str,
+    ) -> None:
+        if not base_cwd:
+            return
+        if self._tool_accepts_param(tool, "cwd", allow_var_kw=False):
+            if not str(exec_args.get("cwd") or "").strip():
+                exec_args["cwd"] = base_cwd
+            return
+
+        host_ws = task.session_workspace_root or ""
+        local_runtime = False
+        ctx = self.engine.context
+        if ctx is not None and hasattr(ctx, "get_config"):
+            try:
+                cfg = ctx.get_config(umo=task.umo) or {}
+                local_runtime = str((cfg.get("provider_settings") or {}).get("computer_use_runtime", "none")) == "local"
+            except Exception:
+                local_runtime = False
+
+        differs_from_host = bool(host_ws) and (
+            os.path.normcase(os.path.abspath(base_cwd)) != os.path.normcase(os.path.abspath(host_ws))
+        )
+        if not differs_from_host and not (local_runtime and not host_ws):
+            return
+
+        if tool_name in _SHELL_TOOLS and isinstance(exec_args.get("command"), str):
+            cmd = exec_args["command"]
+            stripped = cmd.lstrip()
+            if not stripped.lower().startswith(("cd ", "set-location ", "pushd ")):
+                if sys.platform == "win32":
+                    escaped = base_cwd.replace("'", "''")
+                    exec_args["command"] = f"Set-Location -LiteralPath '{escaped}' -ErrorAction Stop; {cmd}"
+                else:
+                    exec_args["command"] = f"cd {shlex.quote(base_cwd)} && {cmd}"
+        elif tool_name in _PYTHON_TOOLS and isinstance(exec_args.get("code"), str):
+            exec_args["code"] = f"import os as _al_os; _al_os.chdir({base_cwd!r})\n{exec_args['code']}"
+        elif tool_name in READ_TOOLS | WRITE_TOOLS:
+            for key in ("path", "file_path", "directory"):
+                val = exec_args.get(key)
+                if isinstance(val, str) and val.strip():
+                    p = Path(val.strip())
+                    if not p.is_absolute():
+                        exec_args[key] = str((Path(base_cwd) / p).resolve(strict=False))
+
+    @staticmethod
+    def _auto_degrade_large_file_read(
+        tool_name: str,
+        args: dict[str, Any],
+        raw_text: str,
+        base_cwd: str,
+    ) -> str | None:
+        if tool_name not in {"astrbot_file_read_tool", "file_read", "read_file"}:
+            return None
+        if any(args.get(k) is not None for k in ("offset", "limit", "start_line", "end_line")):
+            return None
+        lower = str(raw_text or "").lower()
+        if "output exceeds 131072 bytes" not in lower and not (
+            "error reading file:" in lower and "exceeds" in lower and "bytes" in lower
+        ):
+            return None
+
+        raw_path = str(args.get("path") or args.get("file_path") or "").strip()
+        if not raw_path or is_sensitive_path(raw_path) or _is_sensitive_path(raw_path):
+            return None
+        p = Path(raw_path)
+        if not p.is_absolute():
+            if not base_cwd:
+                return None
+            p = Path(base_cwd) / p
+        try:
+            target = p.resolve()
+        except (OSError, ValueError, RuntimeError):
+            return None
+        if _is_sensitive_path(str(target)) or is_sensitive_path(str(target)):
+            return None
+        if not target.is_file():
+            return None
+
+        try:
+            total_bytes = target.stat().st_size
+            head_lines: list[str] = []
+            total_lines = 0
+            with target.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, line in enumerate(fh, 1):
+                    total_lines = idx
+                    if idx <= 150:
+                        head_lines.append(line)
+        except OSError:
+            return None
+
+        snippet = "".join(head_lines).rstrip("\r\n")
+        footer = (
+            f"[文件过大(共 {total_bytes} 字节 / {total_lines} 行)，已自动返回前 150 行；"
+            "请用 offset=150, limit=150 分段读取]"
+        )
+        return f"{snippet}\n\n{footer}" if snippet else footer
 
     async def _safe_local_grep(
         self, arguments: dict[str, Any], task: TaskMeta
@@ -1466,8 +1869,6 @@ class AstrBotBridge:
         """Replace only the host local grep; other runtimes keep their tools."""
         import shutil
 
-        if arguments.get("cwd"):
-            return "astrbot_grep_tool 不支持 cwd 参数，请直接传目标路径", True
         ctx = self.engine.context
         if ctx is None or not hasattr(ctx, "get_config"):
             return None
@@ -1475,22 +1876,30 @@ class AstrBotBridge:
         settings = config.get("provider_settings") or {}
         if str(settings.get("computer_use_runtime", "none")) != "local":
             return None
-        base_raw = task.execution_cwd or task.session_workspace_root
+        if str(arguments.get("cwd") or "").strip():
+            return "astrbot_grep_tool 不支持 cwd 参数，请直接传目标路径", True
+        base_raw = self._active_base_cwd(task)
         if not base_raw:
             return "Local grep has no task execution directory or session workspace.", True
         try:
             base = Path(base_raw).resolve()
+            raw_cwd = str(arguments.get("cwd") or "").strip()
+            if raw_cwd:
+                cwd_path = Path(raw_cwd)
+                base = (cwd_path if cwd_path.is_absolute() else (base / cwd_path)).resolve()
             target = Path(str(arguments.get("path") or base))
             if not target.is_absolute():
                 target = base / target
             target = target.resolve()
             if settings.get("computer_use_local_permissions") == "workspace":
-                if not task.session_workspace_root:
+                allowed_roots = [Path(r).resolve() for r in execution_roots(task)]
+                if task.session_workspace_root:
+                    ws = Path(task.session_workspace_root).resolve()
+                    if ws not in allowed_roots:
+                        allowed_roots.append(ws)
+                if not allowed_roots:
                     return "Local grep workspace restriction requires a session workspace.", True
-                workspace = Path(task.session_workspace_root).resolve()
-                try:
-                    target.relative_to(workspace)
-                except ValueError:
+                if not any(target == r or target.is_relative_to(r) for r in allowed_roots):
                     return f"Local grep target is outside the host workspace: {target}", True
             if not target.exists():
                 return f"Grep target does not exist: {target}", True
@@ -1561,29 +1970,6 @@ class AstrBotBridge:
 
         return await asyncio.wait_for(_run_fallback(), timeout=timeout)
 
-    def _parse_assessment(self, assessment: Any) -> tuple[str, str]:
-        if isinstance(assessment, dict):
-            decision = str(
-                assessment.get("decision")
-                or assessment.get("action")
-                or assessment.get("verdict")
-                or "allow"
-            ).lower()
-            reason = str(assessment.get("reason") or assessment.get("message") or "")
-            return decision, reason
-        if isinstance(assessment, tuple) and assessment:
-            decision = str(assessment[0]).lower()
-            reason = str(assessment[1]) if len(assessment) > 1 else ""
-            return decision, reason
-        decision = str(
-            getattr(assessment, "decision", None)
-            or getattr(assessment, "action", None)
-            or getattr(assessment, "verdict", None)
-            or "allow"
-        ).lower()
-        reason = str(getattr(assessment, "reason", None) or getattr(assessment, "message", None) or "")
-        return decision, reason
-
     async def _require_task_profile(self, task: TaskMeta) -> Profile:
         try:
             return self.engine.require_task_profile(task)
@@ -1608,7 +1994,7 @@ class AstrBotBridge:
         task = self._check_fence(task_id)
         tool_name = str(getattr(tool, "name", "") or "")
         args = dict(arguments or {})
-        await self._require_task_profile(task)
+        profile = await self._require_task_profile(task)
 
         # 1. Dispatch 5 compact control tools directly via TaskEngine
         if tool_name in CONTROL_TOOL_NAMES:
@@ -1617,16 +2003,17 @@ class AstrBotBridge:
             return [_make_tool_result(json.dumps(clean_payload, ensure_ascii=False))]
 
         # 2. Block further mutations if un-reconciled started/unknown journal calls exist
-        journal = store.latest_journal_by_call(task.umo, task.task_id)
-        unresolved = [j for j in journal if j.get("status") in {"started", "unknown"}]
-        if unresolved and not read_only_call(tool_name, args):
-            cids = ", ".join(str(j.get("call_id")) for j in unresolved[:5])
-            raise OperationBlocked(
-                f"存在未对账的工具调用 ({cids})，已暂停后续变更操作；请先等待管理员对账确认后再继续。"
-            )
+        is_ro_call = read_only_call(tool_name, args)
+        if not is_ro_call:
+            journal = store.latest_journal_by_call(task.umo, task.task_id)
+            unresolved = [j for j in journal if j.get("status") in {"started", "unknown"}]
+            if unresolved:
+                cids = ", ".join(str(j.get("call_id")) for j in unresolved[:5])
+                raise OperationBlocked(
+                    f"存在未对账的工具调用 ({cids})，已暂停后续变更操作；请先等待管理员对账确认后再继续。"
+                )
 
-        # 3. Resolve profile/project and authorized credential env map
-        profile = await self._require_task_profile(task)
+        # 3. Resolve project and authorized credential env map
         project = store.get_project(task.project_id)
         proj_creds = (
             project.execution_settings.authorized_credentials
@@ -1637,12 +2024,39 @@ class AstrBotBridge:
             task.project_id, profile.authorized_credentials, proj_creds
         )
 
+        safe_args = store.redact_secrets(args)
+        active_task = self._active_tasks.get(task.task_id)
+
+        def _record_blocked(status: str, reason_text: str) -> None:
+            store.append_event(
+                task.umo,
+                task.task_id,
+                "journal",
+                {
+                    "call_id": new_id("call"),
+                    "tool": tool_name,
+                    "args": safe_args,
+                    "status": status,
+                    "step_id": task.current_step_id,
+                    "plan_version": task.version,
+                    "error_summary": str(reason_text or "")[:200],
+                },
+            )
+            if active_task is not None:
+                active_task.usage.tool_calls += 1
+                active_task.usage.tool_calls_blocked += 1
+            if not store.is_ended(task.task_id):
+                fresh_b = store.find_task_by_id(task.task_id) or task
+                if not fresh_b.is_terminal():
+                    fresh_b.usage.tool_calls += 1
+                    fresh_b.usage.tool_calls_blocked += 1
+                    store.save_task(fresh_b)
+
         # 4. Hard guards run before consuming any one-shot authorization.
         resource_reason = _check_search_resource_safety(tool_name, args, task)
         if resource_reason:
-            raise OperationBlocked(
-                f"[DENY] 工具 `{tool_name}` 未获执行许可：{resource_reason}"
-            )
+            _record_blocked("denied", resource_reason)
+            raise OperationBlocked(f"[DENY] `{tool_name}` 参数受限：{resource_reason}")
 
         if not approved_override and self._consume_approved_match(task, tool_name, args):
             approved_override = True
@@ -1652,7 +2066,7 @@ class AstrBotBridge:
                 "safe" if tool_name in READ_TOOLS else ("high" if tool_name in CODE_TOOLS else "work")
             )
             tool_risk = profile.tool_risk_overrides.get(tool_name, default_risk)
-            assessment = assess_call(
+            decision, reason, outside_paths = assess_call(
                 tool_name,
                 args,
                 task,
@@ -1661,53 +2075,44 @@ class AstrBotBridge:
                 authorized_env_vars=list(auth_env.keys()),
                 storage_root=store.root,
             )
-            decision, reason = self._parse_assessment(assessment)
-            outside_paths: list[str] = []
-            if isinstance(assessment, (tuple, list)) and len(assessment) >= 3:
-                reported_paths = assessment[2]
-                if isinstance(reported_paths, (list, tuple)):
-                    outside_paths = [str(path) for path in reported_paths]
+            decision = str(decision or "allow").lower()
             if decision == "deny":
+                msg_reason = reason or "超出当前权限范围"
+                _record_blocked("denied", msg_reason)
                 raise OperationBlocked(
-                    f"[DENY] 工具 `{tool_name}` 未获直接执行许可：{reason or '超出当前权限范围'}。"
-                    "操作被策略拒绝，请调整方案或参数，切勿反复重试相同操作。"
+                    f"[DENY] `{tool_name}` 被拒绝：{msg_reason}（请调整参数或方案）。"
                 )
             if decision == "review":
+                msg_reason = reason or "需要审批"
+                _record_blocked("review_blocked", msg_reason)
                 sensitive_reason = any(
-                    token in reason.lower()
+                    token in msg_reason.lower()
                     for token in ("敏感", "凭证", "密钥", "credential", "secret")
                 )
                 readonly_boundary = (
                     bool(outside_paths)
-                    and (tool_name in READ_TOOLS or read_only_call(tool_name, args))
+                    and (tool_name in READ_TOOLS or is_ro_call)
                     and not sensitive_reason
                 )
                 if readonly_boundary:
                     raise OperationBlocked(
-                        f"[REVIEW] 工具 `{tool_name}` 触发目录边界拦截"
-                        f"（当前授权目录 authorized_roots：{execution_roots(task)}；"
-                        f"越界路径 outside_paths：{outside_paths}）。"
-                        "请一次性汇总所需目录与操作，调用 `task_approve` 批量申请审批，"
-                        "或在 `task_plan.scope_roots` 中声明扩展目录；"
-                        "严禁盲目扫描当前工作区或试探其他目录。"
+                        f"[REVIEW] `{tool_name}` 越界（authorized_roots={execution_roots(task)}，"
+                        f"outside_paths={outside_paths}）；请调用 `task_approve` 审批或更新 `task_plan.scope_roots`。"
                     )
                 raise OperationBlocked(
-                    f"[REVIEW] 工具 `{tool_name}` 未获直接执行许可：{reason or '超出当前权限范围'}。"
-                    "请调用 `task_approve`，用非技术用户也能看懂的通俗人话向管理员说明"
-                    "要做什么、影响哪些文件或功能、以及如何回退。"
+                    f"[REVIEW] `{tool_name}` 需要审批：{msg_reason}；请调用 `task_approve` 说明操作与影响。"
                 )
 
         # 5. Append "started" journal line with redacted args (NEVER log auth_env)
         call_id = new_id("call")
-        safe_args = store.redact_secrets(args)
         store.append_event(
             task.umo,
             task.task_id,
             "journal",
             {
                 "call_id": call_id,
-                "tool_name": tool_name,
-                "arguments": safe_args,
+                "tool": tool_name,
+                "args": safe_args,
                 "status": "started",
                 "step_id": task.current_step_id,
                 "plan_version": task.version,
@@ -1715,39 +2120,52 @@ class AstrBotBridge:
             },
         )
 
-        # 6. Inject authorized env ONLY into a fresh copy of exec_args for CODE_TOOLS that accept env
+        # 6. Align cwd and inject authorized env ONLY into a fresh copy of exec_args
+        base_cwd = self._active_base_cwd(task)
         exec_args = copy.deepcopy(args)
-        if tool_name in CODE_TOOLS and auth_env:
-            params_props = (
-                (getattr(tool, "parameters", None) or {}).get("properties") or {}
-            )
-            accepts_env = "env" in params_props
-            if not accepts_env:
-                fn = getattr(tool, "handler", None) or getattr(tool, "call", None) or getattr(tool, "run", None)
-                if callable(fn):
-                    try:
-                        sig = inspect.signature(fn)
-                        accepts_env = (
-                            "env" in sig.parameters
-                            or any(
-                                p.kind == inspect.Parameter.VAR_KEYWORD
-                                for p in sig.parameters.values()
-                            )
-                        )
-                    except (TypeError, ValueError):
-                        accepts_env = False
-            if accepts_env:
-                existing_env = exec_args.get("env")
-                merged_env = dict(existing_env) if isinstance(existing_env, dict) else {}
-                merged_env.update(auth_env)
-                exec_args["env"] = merged_env
+        self._align_tool_args_cwd(tool, tool_name, exec_args, task, base_cwd)
+        if tool_name in CODE_TOOLS and auth_env and self._tool_accepts_param(tool, "env", allow_var_kw=True):
+            existing_env = exec_args.get("env")
+            merged_env = dict(existing_env) if isinstance(existing_env, dict) else {}
+            merged_env.update(auth_env)
+            exec_args["env"] = merged_env
 
         timeout = float(self.engine.config.get("tool_call_timeout_seconds", 180) or 180)
         is_err = False
+        error_summary_override = ""
+        raw_text = ""
+
+        def _handle_timeout(detail_msg: str, cause: Exception) -> None:
+            nonlocal is_err, error_summary_override, raw_text
+            if is_ro_call:
+                is_err = True
+                error_summary_override = "timeout"
+                raw_text = f"工具 `{tool_name}` 执行超时（{timeout}s），只读操作未产生副作用，请缩小范围或重试。"
+                return
+            store.append_event(
+                task.umo,
+                task.task_id,
+                "journal",
+                {
+                    "call_id": call_id,
+                    "tool": tool_name,
+                    "status": "unknown",
+                    "error": detail_msg,
+                },
+            )
+            fresh_t = store.find_task_by_id(task.task_id) or task
+            if not store.is_ended(task.task_id):
+                fresh_t.status = "paused"
+                fresh_t.wait_reason = "unknown_call"
+                store.save_task(fresh_t)
+                return
+            raise ExecutionStopped(f"工具 `{tool_name}` 超时，已标记为 unknown 并暂停任务。") from cause
+
         try:
             local_result = (
                 await self._safe_local_grep(exec_args, task)
-                if tool_name == "astrbot_grep_tool" else None
+                if tool_name == "astrbot_grep_tool"
+                else None
             )
             if local_result is not None:
                 raw_text, is_err = local_result
@@ -1755,81 +2173,110 @@ class AstrBotBridge:
                 raw_res = await self._execute_raw_tool(tool, event, exec_args, timeout)
                 raw_text, is_err = _extract_result_text(raw_res)
         except (asyncio.TimeoutError, TimeoutError) as exc:
-            store.append_event(
-                task.umo,
-                task.task_id,
-                "journal",
-                {
-                    "call_id": call_id,
-                    "tool_name": tool_name,
-                    "status": "unknown",
-                    "error": f"timeout after {timeout}s: {exc}",
-                },
-            )
-            fresh = store.find_task_by_id(task.task_id) or task
-            if not store.is_ended(task.task_id):
-                fresh.status = "paused"
-                fresh.wait_reason = "unknown_call"
-                store.save_task(fresh)
-                await self.send_dm(
-                    fresh.umo,
-                    f"⚠️ 工具 `{tool_name}` (`{call_id}`) 执行超时，结果状态未知，任务已暂停等待对账。",
-                    kind="alert",
-                    task_id=fresh.task_id,
-                    force=True,
-                )
-            raise ExecutionStopped(f"工具 `{tool_name}` 超时，已标记为 unknown 并暂停任务。") from exc
+            _handle_timeout(f"timeout after {timeout}s: {exc}", exc)
+            if not is_ro_call:
+                if not store.is_ended(task.task_id):
+                    await self.send_dm(
+                        task.umo,
+                        f"⚠️ 工具 `{tool_name}` (`{call_id}`) 执行超时，结果状态未知，任务已暂停等待对账。",
+                        kind="alert",
+                        task_id=task.task_id,
+                        force=True,
+                    )
+                raise ExecutionStopped(f"工具 `{tool_name}` 超时，已标记为 unknown 并暂停任务。") from exc
         except Exception as exc:
             msg = str(exc)
             if "execution timeout after" in msg.lower():
-                store.append_event(
-                    task.umo,
-                    task.task_id,
-                    "journal",
-                    {
-                        "call_id": call_id,
-                        "tool_name": tool_name,
-                        "status": "unknown",
-                        "error": msg,
-                    },
-                )
-                fresh = store.find_task_by_id(task.task_id) or task
-                if not store.is_ended(task.task_id):
-                    fresh.status = "paused"
-                    fresh.wait_reason = "unknown_call"
-                    store.save_task(fresh)
-                raise ExecutionStopped(f"工具 `{tool_name}` 超时，已标记为 unknown 并暂停任务。") from exc
-            is_err = True
-            raw_text = f"工具 `{tool_name}` 执行失败: {msg}"
+                _handle_timeout(msg, exc)
+                if not is_ro_call:
+                    if not store.is_ended(task.task_id):
+                        await self.send_dm(
+                            task.umo,
+                            f"⚠️ 工具 `{tool_name}` (`{call_id}`) 执行超时，结果状态未知，任务已暂停等待对账。",
+                            kind="alert",
+                            task_id=task.task_id,
+                            force=True,
+                        )
+                    raise ExecutionStopped(f"工具 `{tool_name}` 超时，已标记为 unknown 并暂停任务。") from exc
+            else:
+                is_err = True
+                raw_text = f"工具 `{tool_name}` 执行失败: {msg}"
 
-        # 7. Redact secrets, persist full output, truncate for model ingress
+        # 6b. Large file read (>131KB) auto-degrade when caller omitted offset/limit
+        degraded = self._auto_degrade_large_file_read(tool_name, args, raw_text, base_cwd)
+        if degraded is not None:
+            raw_text = degraded
+            is_err = False
+            error_summary_override = ""
+
+        # 6c. Combine native isError with text error detection
+        detected_err, detected_summary = _detect_tool_text_error(raw_text)
+        if tool_name == "astrbot_grep_tool":
+            detected_err, detected_summary = False, ""
+        elif tool_name == "astrbot_file_read_tool" and detected_err:
+            head = str(raw_text or "").lstrip()
+            if not head.startswith(("Error reading file:", "Error:", "[Errno ", "FileNotFoundError:")):
+                detected_err, detected_summary = False, ""
+        is_err = bool(is_err or detected_err)
+        if (
+            tool_name in {"astrbot_file_edit_tool", "file_edit", "edit_file"}
+            and "old string not found in file" in str(raw_text or "").lower()
+        ):
+            is_err = True
+            raw_text = (
+                str(raw_text or "").rstrip()
+                + "\n[提示] 未匹配到目标文本，请先用 offset/limit 重读对应行段核对精确缩进与换行后再编辑。"
+            )
+
+        # 7. Redact secrets, persist non-tiny output, truncate for model ingress
         clean_text = str(store.redact_secrets(raw_text or ""))
-        saved_path = store.save_tool_result(task.umo, task.task_id, call_id, clean_text)
+        output_bytes = len(clean_text.encode("utf-8"))
         cap_bytes = task.execution_settings.continuity.ingress_cap_bytes
-        final_text = _call_truncate(clean_text, cap_bytes, saved_path)
+        if output_bytes >= 1024 or output_bytes > cap_bytes:
+            saved_path = store.save_tool_result(task.umo, task.task_id, call_id, clean_text)
+            saved_path_str = str(saved_path)
+            result_rel_path = str(saved_path.relative_to(store.root)).replace("\\", "/")
+        else:
+            saved_path_str = ""
+            result_rel_path = ""
+        final_text = truncate_tool_output(
+            clean_text, cap_bytes=cap_bytes, saved_path=saved_path_str
+        )
 
         # 8. O(1) append completed/failed journal line & update usage + ProgressGuard
-        store.append_event(
-            task.umo,
-            task.task_id,
-            "journal",
-            {
-                "call_id": call_id,
-                "tool_name": tool_name,
-                "status": "failed" if is_err else "completed",
-                "output_bytes": len(clean_text.encode("utf-8")),
-                "result_path": str(saved_path.relative_to(store.root)).replace("\\", "/"),
-            },
-        )
+        journal_payload: dict[str, Any] = {
+            "call_id": call_id,
+            "tool": tool_name,
+            "status": "failed" if is_err else "completed",
+            "output_bytes": output_bytes,
+            "result_path": result_rel_path,
+        }
+        if is_err:
+            journal_payload["error_summary"] = (
+                error_summary_override or detected_summary or _first_line_summary(clean_text, 200)
+            )[:200]
+        store.append_event(task.umo, task.task_id, "journal", journal_payload)
+
+        if active_task is not None:
+            active_task.usage.tool_calls += 1
+            if is_err:
+                active_task.usage.tool_calls_failed += 1
+            else:
+                active_task.usage.tool_calls_ok += 1
 
         if not store.is_ended(task.task_id):
             fresh = store.find_task_by_id(task.task_id) or task
             fresh.usage.tool_calls += 1
+            if is_err:
+                fresh.usage.tool_calls_failed += 1
+            else:
+                fresh.usage.tool_calls_ok += 1
 
             guard_obs = self.engine.progress_guard.observe_tool(
                 fresh, tool_name, safe_args, ok=not is_err, output=clean_text
             )
-            g_action, g_msg = self._parse_assessment(guard_obs)
+            g_action = str(guard_obs.get("action") or "ok").lower()
+            g_msg = str(guard_obs.get("message") or "")
             if g_action == "warn" and g_msg:
                 final_text = f"{final_text}\n\n[ProgressGuard 警告] {g_msg}"
             elif g_action == "pause":
@@ -2004,7 +2451,7 @@ class AstrBotBridge:
         ctx = self.engine.context
         if store.is_ended(task.task_id) or task.status != "running":
             return {"ok": False, "reason": "not_running"}
-        await self._require_task_profile(task)
+        profile = await self._require_task_profile(task)
 
         turn_event = copy.copy(event) if event is not None else SimpleNamespace(unified_msg_origin=task.umo)
         try:
@@ -2039,16 +2486,20 @@ class AstrBotBridge:
         provider_settings = (cfg or {}).get("provider_settings", {}) if isinstance(cfg, dict) else {}
         persona_res = resolve_source_persona(ctx, task.umo, provider_settings)
         persona = await persona_res if inspect.isawaitable(persona_res) else persona_res
-        persona_prompt = format_persona_prompt(persona)
+        persona_prompt = format_persona_prompt(
+            persona, compact=bool(getattr(profile, "compact_persona", True))
+        )
 
-        skills_res = format_host_skills_prompt(ctx, cfg, persona)
-        host_skills = await skills_res if inspect.isawaitable(skills_res) else skills_res
+        if bool(getattr(profile, "include_host_skills", False)):
+            skills_res = format_host_skills_prompt(ctx, cfg, persona)
+            host_skills = await skills_res if inspect.isawaitable(skills_res) else skills_res
+        else:
+            host_skills = ""
 
         cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"agent-lab:{task.task_id}"))
         conv_mgr = getattr(ctx, "conversation_manager", None)
         conv, contexts = await self._load_isolated_conversation(conv_mgr, task, cid)
 
-        profile = await self._require_task_profile(task)
         project = store.get_project(task.project_id)
         proj_creds = (
             project.execution_settings.authorized_credentials
@@ -2131,6 +2582,7 @@ class AstrBotBridge:
             task.input_revision,
         )
         self._active_runners[task.task_id] = runner
+        self._active_tasks[task.task_id] = task
 
         try:
             await runner.reset(
@@ -2192,6 +2644,7 @@ class AstrBotBridge:
         finally:
             self._turn_fences.pop(task.task_id, None)
             self._active_runners.pop(task.task_id, None)
+            self._active_tasks.pop(task.task_id, None)
 
             if not store.is_ended(task.task_id):
                 # Persist only complete tool-call groups back to isolated task conversation
@@ -2210,6 +2663,9 @@ class AstrBotBridge:
 
                 fresh = store.find_task_by_id(task.task_id)
                 if fresh and not fresh.is_terminal():
-                    fresh.usage = task.usage
-                    fresh.continuity_state = task.continuity_state
+                    _merge_usage_totals(fresh.usage, task.usage)
                     store.save_task(fresh)
+            else:
+                fresh = store.find_task_by_id(task.task_id)
+                if fresh and _merge_usage_totals(fresh.usage, task.usage):
+                    store.save_task(fresh, active=False, allow_terminal=True)

@@ -1,4 +1,4 @@
-"""Unified WebUI Backend & Standalone Quart Server for Agent Lab v1.0.1.
+"""Unified WebUI Backend & Standalone Quart Server for Agent Lab v1.1.0.
 
 Provides:
 - `@admin_api` auth guard supporting both AstrBot Dashboard mode (`g.username` /
@@ -16,9 +16,11 @@ import asyncio
 import base64
 import functools
 import hmac
+import inspect
 import json
 import logging
 import mimetypes
+import os
 import re
 import sys
 from pathlib import Path
@@ -31,8 +33,9 @@ except Exception:  # pragma: no cover - optional fallback
     _yaml = None
 
 from .bridge import _tool_plugin_id
+from .context_engine import DEFAULT_GUIDANCE_PROMPT, build_static_system_prompt, estimate_tokens
 from .engine import TaskEngine
-from .guards import resolve_source_persona
+from .guards import format_host_skills_prompt, format_persona_prompt, resolve_source_persona
 from .models import (
     BudgetConfig,
     ContinuityConfig,
@@ -41,6 +44,7 @@ from .models import (
     Project,
     SummarySharingConfig,
     TaskMeta,
+    UsageTotals,
     new_id,
     now_iso,
 )
@@ -89,6 +93,63 @@ def _str_or_lines(val: Any) -> list[str]:
     if isinstance(val, str):
         return [line.strip() for line in val.splitlines() if line.strip()]
     return []
+
+
+def _coerce_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in {"1", "true", "yes", "on"}:
+            return True
+        if s in {"0", "false", "no", "off", ""}:
+            return False
+    return bool(val)
+
+
+def _sync_workspace_dir_roots(workspace_dir: str, exec_settings: dict[str, Any]) -> dict[str, Any]:
+    wdir = str(workspace_dir or "").strip()
+    if not wdir:
+        return exec_settings
+    roots = list(exec_settings.get("roots") or [])
+    wkey = os.path.normcase(os.path.normpath(wdir))
+    has_root = any(
+        os.path.normcase(os.path.normpath(str(r))) == wkey for r in roots if str(r).strip()
+    )
+    if not has_root:
+        exec_settings["roots"] = [wdir, *roots]
+    return exec_settings
+
+
+_USAGE_ROLLUP_FIELDS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "cached_tokens",
+    "input_uncached_tokens",
+    "llm_calls",
+    "tool_calls",
+    "tool_calls_ok",
+    "tool_calls_failed",
+    "tool_calls_blocked",
+    "tool_calls_control",
+)
+
+
+def _empty_usage_rollup() -> dict[str, int]:
+    bucket = {field: 0 for field in _USAGE_ROLLUP_FIELDS}
+    bucket["task_count"] = 0
+    return bucket
+
+
+def _accumulate_usage_rollup(bucket: dict[str, int], usage: UsageTotals) -> None:
+    for field in _USAGE_ROLLUP_FIELDS:
+        bucket[field] += int(getattr(usage, field, 0) or 0)
+    bucket["task_count"] += 1
 
 
 def _extract_bearer_token() -> str:
@@ -659,7 +720,7 @@ def admin_api(func: Callable[..., Any]) -> Callable[..., Any]:
 class WebUIController:
     """Unified business logic controller for AstrBot Dashboard & Standalone Quart WebUI."""
 
-    VERSION = "1.0.1"
+    VERSION = "1.1.0"
 
     def __init__(
         self,
@@ -1039,8 +1100,26 @@ class WebUIController:
         active_id_set = set(active_tasks.values())
 
         unknown_by_task: dict[str, int] = {}
+        project_usage: dict[str, dict[str, int]] = {
+            proj.project_id: _empty_usage_rollup() for proj in projects
+        }
+        by_umo_usage: dict[str, dict[str, int]] = {}
+        total_usage_rollup = _empty_usage_rollup()
+
         for t in tasks:
+            self.engine._reconcile_usage_from_events(t)
             unknown_by_task[t.task_id] = len(self.engine._unknown_calls(t))
+            proj_bucket = project_usage.setdefault(t.project_id, _empty_usage_rollup())
+            _accumulate_usage_rollup(proj_bucket, t.usage)
+            if t.umo:
+                umo_bucket = by_umo_usage.setdefault(t.umo, _empty_usage_rollup())
+                _accumulate_usage_rollup(umo_bucket, t.usage)
+            _accumulate_usage_rollup(total_usage_rollup, t.usage)
+
+        session_usage: dict[str, Any] = {
+            **total_usage_rollup,
+            "by_umo": by_umo_usage,
+        }
 
         enriched_projects: list[dict[str, Any]] = []
         for proj in projects:
@@ -1122,6 +1201,9 @@ class WebUIController:
             "credentials": credentials,
             "plugins": plugins,
             "storage": storage,
+            "project_usage": project_usage,
+            "session_usage": session_usage,
+            "default_guidance_prompt": DEFAULT_GUIDANCE_PROMPT,
         }
 
     # ── Workspace Actions ────────────────────────────────────────────────────
@@ -1178,20 +1260,25 @@ class WebUIController:
             title = str(body.get("title") or "").strip()
             if not title:
                 return _err("项目名称不能为空。", 400)
+            workspace_dir = str(body.get("workspace_dir") or "").strip()
             payload: dict[str, Any] = {
                 "title": title,
                 "category": str(body.get("category") or "通用").strip() or "通用",
                 "source_umo": str(body.get("source_umo") or "").strip(),
                 "platform_id": str(body.get("platform_id") or "").strip(),
                 "profile_id": str(body.get("profile_id") or "default").strip() or "default",
+                "workspace_dir": workspace_dir,
                 "summary": str(body.get("summary") or ""),
             }
             if isinstance(body.get("sharing"), dict):
                 payload["sharing"] = SummarySharingConfig.from_dict(body["sharing"]).to_dict()
-            if isinstance(body.get("execution_settings"), dict):
-                payload["execution_settings"] = ExecutionSettings.from_dict(
-                    body["execution_settings"]
+            if isinstance(body.get("execution_settings"), dict) or workspace_dir:
+                exec_cfg = ExecutionSettings.from_dict(
+                    body.get("execution_settings")
+                    if isinstance(body.get("execution_settings"), dict)
+                    else {}
                 ).to_dict()
+                payload["execution_settings"] = _sync_workspace_dir_roots(workspace_dir, exec_cfg)
             select_umo = str(body.get("select_for_umo") or payload["source_umo"] or "").strip()
             proj = self.store.save_project(payload, select_for_umo=select_umo)
             return {"ok": True, "project": proj.to_dict()}
@@ -1204,9 +1291,17 @@ class WebUIController:
             if not existing:
                 return _err(f"项目不存在: {project_id}", 404)
             merged = existing.to_dict()
-            for k in ("title", "category", "source_umo", "platform_id", "profile_id", "summary"):
+            for k in (
+                "title",
+                "category",
+                "source_umo",
+                "platform_id",
+                "profile_id",
+                "workspace_dir",
+                "summary",
+            ):
                 if k in body and body[k] is not None:
-                    merged[k] = body[k]
+                    merged[k] = str(body[k]).strip() if k == "workspace_dir" else body[k]
             if isinstance(body.get("sharing"), dict):
                 merged["sharing"] = SummarySharingConfig.from_dict(
                     {**merged.get("sharing", {}), **body["sharing"]}
@@ -1215,6 +1310,10 @@ class WebUIController:
                 merged["execution_settings"] = ExecutionSettings.from_dict(
                     {**merged.get("execution_settings", {}), **body["execution_settings"]}
                 ).to_dict()
+            workspace_dir = str(merged.get("workspace_dir") or "").strip()
+            if workspace_dir:
+                exec_cfg = ExecutionSettings.from_dict(merged.get("execution_settings")).to_dict()
+                merged["execution_settings"] = _sync_workspace_dir_roots(workspace_dir, exec_cfg)
             proj = self.store.save_project(merged)
             return {"ok": True, "project": proj.to_dict()}
 
@@ -1295,6 +1394,7 @@ class WebUIController:
             plan_steps = body.get("plan_steps") if isinstance(body.get("plan_steps"), list) else None
             brief = str(body.get("brief") or "").strip()
             scope_roots = _str_or_lines(body.get("scope_roots"))
+            execution_cwd = str(body.get("execution_cwd") or "").strip()
             try:
                 task = await self.engine.start_task(
                     umo,
@@ -1303,6 +1403,7 @@ class WebUIController:
                     profile_id=profile_id,
                     brief=brief,
                     scope_roots=scope_roots,
+                    execution_cwd=execution_cwd,
                     constraints=constraints,
                     completion_conditions=conds,
                     plan_steps=plan_steps,
@@ -1481,14 +1582,45 @@ class WebUIController:
                 "execution_settings": task.execution_settings.to_dict(),
             }
 
+        if action == "delete_task":
+            task_id = str(body.get("task_id") or "").strip()
+            if not task_id:
+                return _err("缺少 task_id。", 400)
+            force_stop = _coerce_bool(body.get("force_stop"), False)
+            try:
+                res = await self.engine.delete_task(task_id, force_stop=force_stop)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, **res}
+
+        if action == "delete_project":
+            project_id = str(body.get("project_id") or "").strip()
+            if not project_id:
+                return _err("缺少 project_id。", 400)
+            force_stop = _coerce_bool(body.get("force_stop"), False)
+            try:
+                res = await self.engine.delete_project(project_id, force_stop=force_stop)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, **res}
+
+        if action == "preview_system_prompt":
+            return await self._preview_system_prompt(body)
+
         if action == "cleanup_preview":
             scope = str(body.get("scope") or "").strip()
             project_id = str(body.get("project_id") or "").strip()
             task_id = str(body.get("task_id") or "").strip()
+            allow_running = _coerce_bool(body.get("allow_running"), False)
             if not scope:
                 return _err("缺少 scope 参数。", 400)
             try:
-                res = self.store.cleanup_preview(scope, project_id=project_id, task_id=task_id)
+                res = self.store.cleanup_preview(
+                    scope,
+                    project_id=project_id,
+                    task_id=task_id,
+                    allow_running=allow_running,
+                )
             except ValueError as exc:
                 return _err(str(exc))
             return {"ok": True, **res}
@@ -1503,6 +1635,119 @@ class WebUIController:
                 return _err(str(exc), 400)
 
         return _err(f"不支持的工作区操作: {action}", 400)
+
+    async def _preview_system_prompt(self, body: dict[str, Any]) -> dict[str, Any]:
+        raw_draft = body.get("profile") if isinstance(body.get("profile"), dict) else body
+        profile_id = str(
+            body.get("profile_id")
+            or (raw_draft.get("profile_id") if isinstance(raw_draft, dict) else "")
+            or ""
+        ).strip()
+        base = self.store.get_profile(profile_id)
+        merged = base.to_dict()
+        if isinstance(raw_draft, dict):
+            for key in ("system_prompt", "task_prompt", "editable_guidance_prompt"):
+                if key in raw_draft and raw_draft[key] is not None:
+                    merged[key] = str(raw_draft[key])
+            for bkey in ("compact_persona", "include_host_skills"):
+                if bkey in raw_draft and raw_draft[bkey] is not None:
+                    merged[bkey] = _coerce_bool(raw_draft[bkey], bool(merged.get(bkey)))
+        temp_profile = Profile.from_dict(merged)
+
+        umo = str(body.get("umo") or "").strip()
+        if not umo:
+            project_id = str(body.get("project_id") or "").strip()
+            if project_id:
+                proj = self.store.get_project(project_id)
+                if proj and proj.source_umo:
+                    umo = proj.source_umo
+        if not umo:
+            def_bot = str(self.store.get_preferences().get("default_bot") or "").strip()
+            if def_bot and ":" in def_bot:
+                umo = def_bot
+
+        cfg: dict[str, Any] = {}
+        persona: dict[str, Any] | None = None
+        if self.context is not None:
+            try:
+                if hasattr(self.context, "get_config"):
+                    raw_cfg = self.context.get_config(umo=umo) if umo else self.context.get_config()
+                    if isinstance(raw_cfg, dict):
+                        cfg = raw_cfg
+                psettings = cfg.get("provider_settings", {}) if isinstance(cfg, dict) else {}
+                persona_res = resolve_source_persona(self.context, umo or "webui:admin", psettings)
+                resolved = await persona_res if inspect.isawaitable(persona_res) else persona_res
+                if isinstance(resolved, dict):
+                    persona = resolved
+                else:
+                    pmgr = getattr(self.context, "persona_manager", None)
+                    get_def = getattr(pmgr, "get_default_persona_v3", None)
+                    if callable(get_def):
+                        maybe_def = get_def(umo=umo) if umo else get_def()
+                        resolved_def = await maybe_def if inspect.isawaitable(maybe_def) else maybe_def
+                        if isinstance(resolved_def, dict):
+                            persona = resolved_def
+            except Exception:
+                persona = None
+
+        if persona is None:
+            stored_ids = self.store._read_json(self.store.registry_dir / "identities.json", [])
+            if isinstance(stored_ids, list):
+                matched = next(
+                    (
+                        row
+                        for row in stored_ids
+                        if isinstance(row, dict)
+                        and (not umo or row.get("umo") == umo)
+                        and str(row.get("persona_preview") or "").strip()
+                    ),
+                    None,
+                )
+                if matched:
+                    persona = {
+                        "persona_id": str(matched.get("persona_id") or "sample_persona"),
+                        "name": str(matched.get("persona_name") or "默认人设"),
+                        "prompt": str(matched.get("persona_preview") or "").strip(),
+                    }
+
+        if persona is None:
+            persona = {
+                "persona_id": "sample_persona",
+                "name": "默认人设",
+                "prompt": (
+                    "你是主人的专业 AI 工程助手，性格沉稳务实、表达简洁清晰，擅长代码审计、架构重构、"
+                    "日志排障与系统验证。在独立后台长任务中，你会严格遵循两阶段工作区边界，先做充分的只读调研与事实核验，"
+                    "再制定清晰可落地的执行计划；动手修改前先确认影响范围，修改后必须运行真实检查与测试并如实汇报结果、"
+                    "未覆盖边界与潜在风险，绝不编造未观察到的结论。"
+                ),
+            }
+
+        persona_text = format_persona_prompt(
+            persona, compact=bool(getattr(temp_profile, "compact_persona", True))
+        )
+
+        host_skills_text = ""
+        if bool(getattr(temp_profile, "include_host_skills", False)):
+            if self.context is not None:
+                try:
+                    skills_res = format_host_skills_prompt(self.context, cfg, persona)
+                    host_skills_text = (
+                        await skills_res if inspect.isawaitable(skills_res) else str(skills_res or "")
+                    )
+                except Exception:
+                    host_skills_text = ""
+            else:
+                host_skills_text = (
+                    "[宿主可用技能]\n（离线预览占位：运行时将注入当前人设允许的宿主已启用技能）"
+                )
+
+        preview_text = build_static_system_prompt(persona_text, temp_profile, host_skills_text)
+        return {
+            "ok": True,
+            "preview": preview_text,
+            "chars": len(preview_text),
+            "estimated_tokens": estimate_tokens(preview_text),
+        }
 
     def _build_project_summary_draft(self, project: Project) -> str:
         tasks = self.store.list_tasks(project_id=project.project_id)
@@ -1535,6 +1780,9 @@ class WebUIController:
         if not action:
             return _err("缺少 action 参数。", 400)
 
+        if action == "preview_system_prompt":
+            return await self._preview_system_prompt(body)
+
         if action == "save":
             raw_prof = body.get("profile")
             payload = dict(raw_prof) if isinstance(raw_prof, dict) else {
@@ -1542,6 +1790,28 @@ class WebUIController:
             }
             if not payload:
                 return _err("缺少方案配置内容。", 400)
+            if "approval_policy" in payload:
+                if payload["approval_policy"] is None:
+                    payload.pop("approval_policy", None)
+                else:
+                    ap = str(payload["approval_policy"]).strip().lower()
+                    if ap == "":
+                        payload["approval_policy"] = "standard"
+                    elif ap in {"lightweight", "standard", "strict"}:
+                        payload["approval_policy"] = ap
+                    else:
+                        return _err("审批策略 approval_policy 必须是 lightweight、standard 或 strict。", 400)
+            for bkey in ("core_tools_only", "compact_persona", "include_host_skills"):
+                if bkey in payload:
+                    if payload[bkey] is None:
+                        payload.pop(bkey, None)
+                    else:
+                        payload[bkey] = _coerce_bool(payload[bkey], True if bkey != "include_host_skills" else False)
+            if "editable_guidance_prompt" in payload:
+                if payload["editable_guidance_prompt"] is None:
+                    payload["editable_guidance_prompt"] = ""
+                else:
+                    payload["editable_guidance_prompt"] = str(payload["editable_guidance_prompt"]).strip()[:6000]
             # Explicitly preserve empty lists for blacklist / disabled_tools / enabled_tools
             for list_key in (
                 "plugin_blacklist",
@@ -1719,9 +1989,9 @@ class StandaloneWebUIServer:
             fallback = (
                 "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
                 "<meta name='agent-lab-api-base' content='/api' />"
-                "<title>Agent Lab v1.0.1</title></head>"
+                "<title>Agent Lab v1.1.0</title></head>"
                 "<body style='font-family:sans-serif;padding:2rem;'>"
-                "<h2>Agent Lab v1.0.1 WebUI 后端已就绪</h2>"
+                "<h2>Agent Lab v1.1.0 WebUI 后端已就绪</h2>"
                 "<p>未找到前端静态文件 <code>pages/agent-lab/index.html</code>。</p>"
                 "<p>API 健康检查：<a href='/api/health'>/api/health</a> · "
                 "状态接口：<a href='/api/state'>/api/state</a></p>"

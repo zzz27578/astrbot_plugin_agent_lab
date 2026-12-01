@@ -1,31 +1,36 @@
-"""Core TaskEngine orchestration for Agent Lab v1.0.1.
+"""Core TaskEngine orchestration for Agent Lab v1.1.0.
 
 Implements:
 - Two-Phase Lifecycle (planning with read-only tools -> grounded plan -> executing)
-- Authority-expansion-only plan re-approval (routine step splits/checks never pause)
+- Three-tier Approval Policy (`lightweight` / `standard` / `strict`)
+- Workspace priority resolution & duplicate scope_roots elimination
 - Terminal fence supremacy (`store.mark_ended` written FIRST)
+- Full-link usage reconciliation & zero-loss finish
 - Startup crash recovery (`started` -> `unknown`, `running` -> `paused`)
 - Global concurrency semaphore + fresh re-read after acquiring semaphore
 """
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import logging
 import os
 import time
 from typing import Any
 
 from .bridge import AstrBotBridge, BudgetExceeded, ExecutionStopped, OperationBlocked
-from .guards import DeliveryVerifier, ProgressGuard
+from .guards import DeliveryVerifier, ProgressGuard, extract_modified_files
 from .models import (
     ApprovalRequest,
     BudgetConfig,
     ContinuityConfig,
     ExecutionSettings,
     Profile,
+    Project,
     QuestionItem,
     TaskMeta,
     TaskStep,
+    UsageTotals,
     new_id,
     now_iso,
 )
@@ -58,6 +63,91 @@ def _normalize_steps(raw_steps: Any, existing: list[TaskStep] | None = None) -> 
             if title:
                 out.append(TaskStep(id=f"s{idx}", title=title[:160]))
     return out
+
+
+def _path_key(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        return os.path.normcase(os.path.normpath(os.path.abspath(s)))
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.normpath(s))
+
+
+def _dedup_paths(*groups: Any) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for seq in groups:
+        if not seq:
+            continue
+        for item in seq:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            norm = os.path.normpath(s)
+            key = _path_key(norm)
+            if key and key not in seen:
+                seen.add(key)
+                out.append(norm)
+    return out
+
+
+def _resolve_primary_workspace(
+    project: Project | None,
+    passed_roots: list[str],
+    explicit_cwd: str = "",
+    session_workspace_root: str = "",
+) -> str:
+    """Resolve primary workspace directory: project > explicit/passed_roots > session."""
+    if project is not None:
+        ws_dir = str(getattr(project, "workspace_dir", "") or "").strip()
+        if ws_dir:
+            return os.path.normpath(ws_dir)
+        exec_cfg = getattr(project, "execution_settings", None)
+        for root in (getattr(exec_cfg, "roots", None) or ()):
+            sr = str(root or "").strip()
+            if sr:
+                return os.path.normpath(sr)
+
+    ecwd = str(explicit_cwd or "").strip()
+    if ecwd:
+        return os.path.normpath(ecwd)
+    for root in (passed_roots or ()):
+        sr = str(root or "").strip()
+        if sr:
+            return os.path.normpath(sr)
+
+    sws = str(session_workspace_root or "").strip()
+    if sws:
+        return os.path.normpath(sws)
+    return ""
+
+
+def _match_approval_triggers(
+    rules: list[str],
+    candidates: list[str],
+) -> list[str]:
+    hits: list[str] = []
+    clean_cands = [str(c or "") for c in candidates if str(c or "").strip()]
+    for rule in rules:
+        rule_s = str(rule or "").strip()
+        if rule_s.startswith("审批:"):
+            pattern = rule_s[len("审批:") :].strip()
+        elif rule_s.startswith("审批："):
+            pattern = rule_s[len("审批：") :].strip()
+        else:
+            continue
+        if not pattern:
+            continue
+        has_glob = any(ch in pattern for ch in "*?[")
+        if any(
+            fnmatch.fnmatch(cand, pattern) or (not has_glob and pattern in cand)
+            for cand in clean_cands
+        ):
+            if pattern not in hits:
+                hits.append(pattern)
+    return hits
 
 
 class TaskEngine:
@@ -129,6 +219,7 @@ class TaskEngine:
         profile_id: str = "",
         brief: str = "",
         scope_roots: list[str] | None = None,
+        execution_cwd: str = "",
         constraints: list[str] | None = None,
         completion_conditions: list[str] | None = None,
         plan_steps: list[Any] | None = None,
@@ -155,9 +246,13 @@ class TaskEngine:
                 project.execution_settings.mode,
             )
             exec_settings.mode = project.execution_settings.mode
-        passed_roots = list(dict.fromkeys(
-            os.path.normpath(str(r).strip()) for r in (scope_roots or []) if str(r).strip()
-        ))
+
+        project_roots = _dedup_paths(
+            [project.workspace_dir] if getattr(project, "workspace_dir", "") else [],
+            exec_settings.roots,
+        )
+        passed_roots = _dedup_paths(scope_roots)
+        combined_roots = _dedup_paths(project_roots, passed_roots)
 
         # Pause any currently running task in the same UMO
         prev = self.store.load_active_task(umo)
@@ -185,7 +280,7 @@ class TaskEngine:
                     reason="创建任务时已提供预设执行步骤，等待确认后开始执行。",
                     plan_version=1,
                     calls=[{
-                        "scope_roots": list(dict.fromkeys(list(exec_settings.roots) + passed_roots)),
+                        "scope_roots": list(combined_roots),
                         "remove_constraints": [],
                     }],
                 )
@@ -214,10 +309,16 @@ class TaskEngine:
             ],
             steps=steps,
             version=version,
-            scope_roots=list(dict.fromkeys(list(exec_settings.roots) + passed_roots)),
-            authorized_scope_roots=list(exec_settings.roots),
+            scope_roots=list(combined_roots),
+            authorized_scope_roots=list(combined_roots),
             execution_settings=exec_settings,
             approvals=approvals,
+        )
+        task.execution_cwd = _resolve_primary_workspace(
+            project,
+            passed_roots,
+            explicit_cwd=execution_cwd,
+            session_workspace_root=task.session_workspace_root,
         )
 
         self.store.save_task(task, active=True)
@@ -276,6 +377,11 @@ class TaskEngine:
         if not parsed_steps:
             return {"ok": False, "error": "计划步骤不能为空。"}
 
+        profile = self.store.get_profile(task.profile_id)
+        approval_policy = str(getattr(profile, "approval_policy", "standard") or "standard").strip().lower()
+        if approval_policy not in {"lightweight", "standard", "strict"}:
+            approval_policy = "standard"
+
         is_initial = task.approved_version == 0
         clean_goal = str(goal or "").strip()
         goal_changed = bool(clean_goal and clean_goal != task.goal)
@@ -284,25 +390,67 @@ class TaskEngine:
             and [str(c).strip() for c in completion_conditions if str(c).strip()]
             != list(task.completion_conditions)
         )
-        auth_roots = set(task.authorized_scope_roots)
-        req_roots = [os.path.normpath(str(r).strip()) for r in (scope_roots or []) if str(r).strip()]
-        new_roots = [
-            r for r in dict.fromkeys([*task.scope_roots, *req_roots]) if r not in auth_roots
-        ]
+        auth_keys = {_path_key(r) for r in task.authorized_scope_roots if str(r or "").strip()}
+        req_roots = _dedup_paths(scope_roots)
+        candidate_roots = _dedup_paths(task.scope_roots, req_roots)
+        new_roots = [r for r in candidate_roots if _path_key(r) not in auth_keys]
         rem_cons = [
             str(c).strip()
             for c in (remove_constraints or [])
             if str(c).strip() in task.constraints
         ]
-
-        needs_approval = (
-            is_initial
-            or goal_changed
-            or conds_changed
-            or bool(new_roots)
-            or bool(rem_cons)
-            or any(a.approval_type == "task_plan" for a in task.pending_approvals())
+        added_cons = [
+            str(c).strip()
+            for c in (constraints or [])
+            if str(c).strip() and str(c).strip() not in task.constraints
+        ]
+        steps_changed = (
+            [(s.id, s.title, s.instruction, s.stage) for s in parsed_steps]
+            != [(s.id, s.title, s.instruction, s.stage) for s in (task.steps or [])]
         )
+
+        plan_texts = [
+            clean_goal or task.goal,
+            str(summary or "").strip(),
+            str(message or "").strip(),
+            *(s.title for s in parsed_steps),
+        ]
+        all_rule_sources = [
+            *(task.execution_settings.warnings if task.execution_settings else ()),
+            *task.constraints,
+            *added_cons,
+        ]
+        explicit_triggers = _match_approval_triggers(all_rule_sources, plan_texts)
+        for st in parsed_steps:
+            st_title = st.title.strip()
+            if st_title.startswith(("审批:", "审批：")) and st_title not in explicit_triggers:
+                explicit_triggers.append(st_title)
+
+        has_pending_plan = any(a.approval_type == "task_plan" for a in task.pending_approvals())
+        if approval_policy == "lightweight":
+            needs_approval = bool(new_roots) or bool(rem_cons) or bool(explicit_triggers)
+        elif approval_policy == "strict":
+            needs_approval = (
+                is_initial
+                or goal_changed
+                or conds_changed
+                or bool(new_roots)
+                or bool(rem_cons)
+                or steps_changed
+                or bool(added_cons)
+                or bool(explicit_triggers)
+                or has_pending_plan
+            )
+        else:
+            needs_approval = (
+                is_initial
+                or goal_changed
+                or conds_changed
+                or bool(new_roots)
+                or bool(rem_cons)
+                or bool(explicit_triggers)
+                or has_pending_plan
+            )
 
         task.steps = parsed_steps
         if summary:
@@ -328,7 +476,7 @@ class TaskEngine:
                     str(c).strip() for c in completion_conditions if str(c).strip()
                 ]
             if new_roots:
-                task.scope_roots = list(dict.fromkeys(list(task.scope_roots) + new_roots))
+                task.scope_roots = _dedup_paths(task.scope_roots, new_roots)
 
             reasons: list[str] = []
             if is_initial:
@@ -341,6 +489,14 @@ class TaskEngine:
                 reasons.append(f"新增目录范围: {', '.join(new_roots)}")
             if rem_cons:
                 reasons.append(f"申请移除约束: {', '.join(rem_cons)}")
+            if approval_policy == "strict" and steps_changed and not is_initial:
+                reasons.append("严格模式步骤变更")
+            if approval_policy == "strict" and added_cons:
+                reasons.append(f"严格模式新增约束: {', '.join(added_cons)}")
+            if explicit_triggers:
+                reasons.append(f"触发审批规则: {', '.join(explicit_triggers)}")
+            if not reasons:
+                reasons.append("存在待审批计划")
 
             for previous in task.approvals:
                 if previous.approval_type == "task_plan" and previous.status == "pending":
@@ -392,6 +548,58 @@ class TaskEngine:
                 "wait_reason": task.wait_reason,
             }
 
+        if approval_policy == "lightweight":
+            for previous in task.approvals:
+                if previous.approval_type == "task_plan" and previous.status == "pending":
+                    previous.status = "approved"
+                    previous.decision = "approved"
+                    previous.decision_note = "轻量策略自动放行"
+                    previous.resolved_at = now_iso()
+            task.version += 1
+            task.approved_version = task.version
+            task.authorization_version = task.version
+            if goal_changed:
+                task.goal = clean_goal[:1200]
+            if conds_changed and completion_conditions is not None:
+                task.completion_conditions = [
+                    str(c).strip() for c in completion_conditions if str(c).strip()
+                ]
+            merged_auth = _dedup_paths(
+                task.authorized_scope_roots,
+                task.scope_roots,
+                req_roots,
+                task.execution_settings.roots,
+            )
+            task.authorized_scope_roots = list(merged_auth)
+            task.scope_roots = list(merged_auth)
+            task.phase = "executing"
+            task.status = "running"
+            task.wait_reason = ""
+            task.human_paused = False
+            self.store.save_task(task)
+            self.store.append_event(
+                task.umo,
+                task.task_id,
+                "log",
+                {
+                    "event": "plan_auto_approved",
+                    "version": task.version,
+                    "approval_policy": approval_policy,
+                    "completed_step": completed_step,
+                },
+            )
+            if event is not None and task.status == "running":
+                self.schedule(event, task.task_id)
+            return {
+                "ok": True,
+                "needs_approval": False,
+                "auto_approved": True,
+                "phase": task.phase,
+                "status": task.status,
+                "version": task.version,
+                "approved_version": task.approved_version,
+            }
+
         # Routine plan update (step split/add/reorder/check) -> no pause!
         task.version += 1
         task.approved_version = task.version
@@ -439,7 +647,6 @@ class TaskEngine:
             raise ValueError("tool_batch 审批必须包含 1 到 20 个操作。")
 
         norm_calls: list[dict[str, Any]] = []
-        ws = task.session_workspace_root or task.execution_cwd or ""
         for c in raw_calls:
             if not isinstance(c, dict):
                 continue
@@ -447,7 +654,7 @@ class TaskEngine:
             targs = dict(c.get("arguments") or c.get("args") or {})
             if not tname:
                 raise ValueError("待审批操作缺少 tool_name。")
-            sig = call_signature(tname, targs, ws, task.version)
+            sig = call_signature(tname, targs)
             norm_calls.append(
                 {
                     "tool_name": tname,
@@ -1054,6 +1261,35 @@ class TaskEngine:
             return [str(x) for x in gaps if str(x).strip()]
         return []
 
+    async def delete_task(
+        self, task_id: str, *, force_stop: bool = False
+    ) -> dict[str, Any]:
+        """Stop (when force_stop=True and running) and delete a task cleanly."""
+        task = self.store.find_task_by_id(task_id)
+        if task is not None and task.status == "running" and force_stop:
+            await self.stop(task_id, reason="用户删除任务")
+            for container in (self._runners, getattr(self, "_tasks", None)):
+                if isinstance(container, dict):
+                    runner = container.pop(task_id, None)
+                    if runner and not runner.done():
+                        runner.cancel()
+        return self.store.delete_task(task_id, allow_running=force_stop)
+
+    async def delete_project(
+        self, project_id: str, *, force_stop: bool = False
+    ) -> dict[str, Any]:
+        """Stop running tasks in project (when force_stop=True) and delete the project."""
+        if force_stop:
+            for t in self.store.list_tasks(project_id=project_id):
+                if t.status == "running":
+                    await self.stop(t.task_id, reason="用户删除项目")
+                    for container in (self._runners, getattr(self, "_tasks", None)):
+                        if isinstance(container, dict):
+                            runner = container.pop(t.task_id, None)
+                            if runner and not runner.done():
+                                runner.cancel()
+        return self.store.delete_project(project_id, allow_running=force_stop)
+
     async def finish_task(
         self,
         task_id: str,
@@ -1061,6 +1297,7 @@ class TaskEngine:
         *,
         message: str = "",
         admin_override: bool = False,
+        usage: UsageTotals | None = None,
         event: Any = None,
     ) -> dict[str, Any]:
         if self.store.is_ended(task_id):
@@ -1077,6 +1314,44 @@ class TaskEngine:
         if gaps and not admin_override:
             return {"ok": False, "gaps": gaps}
 
+        if usage is not None:
+            live_usage = (
+                usage
+                if isinstance(usage, UsageTotals)
+                else UsageTotals.from_dict(usage if isinstance(usage, dict) else None)
+            )
+            for field in (
+                "prompt_tokens",
+                "completion_tokens",
+                "total_tokens",
+                "cached_tokens",
+                "input_uncached_tokens",
+                "llm_calls",
+                "unreported_calls",
+                "tool_calls",
+                "tool_calls_ok",
+                "tool_calls_failed",
+                "tool_calls_blocked",
+                "tool_calls_control",
+                "ticks_used",
+                "handoff_count",
+            ):
+                cur_val = int(getattr(task.usage, field) or 0)
+                live_val = int(getattr(live_usage, field) or 0)
+                if live_val > cur_val:
+                    setattr(task.usage, field, live_val)
+            for gauge in (
+                "last_context_chars",
+                "last_estimated_tokens",
+                "last_handoff_chars",
+                "last_handoff_tokens",
+            ):
+                live_val = int(getattr(live_usage, gauge) or 0)
+                if live_val > 0:
+                    setattr(task.usage, gauge, live_val)
+
+        self._reconcile_usage_from_events(task, journal)
+
         # CRITICAL: write immutable terminal fence FIRST
         self.store.mark_ended(task, "completed", "admin" if admin_override else "agent")
 
@@ -1087,7 +1362,15 @@ class TaskEngine:
             if q.status == "pending":
                 q.status = "cancelled"
 
-        clean_summary = str(final_summary or message or task.current_summary or "").strip()[:8000]
+        clean_summary = str(final_summary or message or task.current_summary or "").strip()
+        modified_files = extract_modified_files(journal)
+        if modified_files:
+            missing_files = [f for f in modified_files if f not in clean_summary]
+            if missing_files:
+                suffix = f"已修改文件：{', '.join(missing_files)}"
+                clean_summary = f"{clean_summary}\n\n{suffix}" if clean_summary else suffix
+        clean_summary = clean_summary[:8000]
+
         task.status = "completed"
         task.phase = "completed"
         task.wait_reason = ""
@@ -1123,25 +1406,75 @@ class TaskEngine:
     def _reconcile_usage_from_events(
         self, task: TaskMeta, journal: list[dict[str, Any]] | None = None
     ) -> bool:
-        """Recover cumulative usage without rewriting metadata on each LLM response."""
-        usage_events = self.store.read_events(task.umo, task.task_id, kind="usage", limit=0)
-        if journal is None:
-            journal = self.store.latest_journal_by_call(task.umo, task.task_id)
-        totals = {
-            field: sum(int(ev.get(field) or 0) for ev in usage_events)
-            for field in ("prompt_tokens", "completion_tokens", "total_tokens")
-        }
-        totals.update(
-            llm_calls=len(usage_events),
-            unreported_calls=sum(1 for ev in usage_events if ev.get("reported") is False),
-            tool_calls=sum(1 for entry in journal if entry.get("status") in {"completed", "failed"}),
+        """Recover full cumulative usage and deduplicated tool counts from events."""
+        usage_events = self.store.read_events(task.umo, task.task_id, kind="usage", limit=None)
+        latest_journal = (
+            journal
+            if journal is not None
+            else self.store.latest_journal_by_call(task.umo, task.task_id)
         )
         changed = False
-        for field, event_value in totals.items():
-            current = getattr(task.usage, field)
-            reconciled = max(current, event_value)
-            if reconciled != current:
-                setattr(task.usage, field, reconciled)
+        if usage_events:
+            totals = {
+                field: sum(int(ev.get(field) or 0) for ev in usage_events)
+                for field in (
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                    "cached_tokens",
+                    "input_uncached_tokens",
+                )
+            }
+            totals["llm_calls"] = len(usage_events)
+            totals["unreported_calls"] = sum(
+                1 for ev in usage_events if ev.get("reported") is False
+            )
+            for field, event_value in totals.items():
+                current = int(getattr(task.usage, field) or 0)
+                reconciled = max(current, event_value)
+                if reconciled != current:
+                    setattr(task.usage, field, reconciled)
+                    changed = True
+
+            latest_prompt_tokens = int(usage_events[-1].get("prompt_tokens") or 0)
+            if (
+                latest_prompt_tokens > 0
+                and task.usage.last_estimated_tokens != latest_prompt_tokens
+            ):
+                task.usage.last_estimated_tokens = latest_prompt_tokens
+                changed = True
+
+        if latest_journal:
+            ok_count = 0
+            failed_count = 0
+            blocked_count = 0
+            control_count = 0
+            for entry in latest_journal:
+                if not isinstance(entry, dict):
+                    continue
+                category = str(entry.get("category") or "").strip().lower()
+                status = str(entry.get("status") or "").strip().lower()
+                if category == "control":
+                    control_count += 1
+                elif status in {"denied", "review_blocked"}:
+                    blocked_count += 1
+                elif status in {"failed", "error", "unknown"}:
+                    failed_count += 1
+                else:
+                    ok_count += 1
+            total_from_journal = ok_count + failed_count + blocked_count + control_count
+            for field, val in (
+                ("tool_calls_ok", ok_count),
+                ("tool_calls_failed", failed_count),
+                ("tool_calls_blocked", blocked_count),
+                ("tool_calls_control", control_count),
+            ):
+                current = int(getattr(task.usage, field) or 0)
+                if val != current:
+                    setattr(task.usage, field, val)
+                    changed = True
+            if total_from_journal != task.usage.tool_calls:
+                task.usage.tool_calls = total_from_journal
                 changed = True
         return changed
 
@@ -1161,14 +1494,16 @@ class TaskEngine:
                         "journal",
                         {
                             "call_id": entry.get("call_id"),
-                            "tool_name": entry.get("tool_name"),
+                            "tool": entry.get("tool") or entry.get("tool_name"),
                             "status": "unknown",
                             "recovered": True,
                         },
                     )
                     unknown_marked += 1
                     changed = True
-            usage_changed = self._reconcile_usage_from_events(task, journal)
+            usage_changed = self._reconcile_usage_from_events(
+                task, None if changed else journal
+            )
             was_running = task.status == "running"
             if was_running:
                 task.status = "paused"

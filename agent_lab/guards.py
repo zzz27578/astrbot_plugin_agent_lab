@@ -1,7 +1,6 @@
-"""Progress loop guard, delivery verification, host persona/skills helpers, and admin shortcuts for Agent Lab v1.0.0."""
+"""Progress loop guard, delivery verification, host persona/skills helpers, and admin shortcuts for Agent Lab v1.1.0."""
 from __future__ import annotations
 
-import hashlib
 import inspect
 import os
 import re
@@ -9,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import TaskMeta
-from .permissions import CODE_TOOLS, CONTROL_TOOL_NAMES, READ_TOOLS, WRITE_TOOLS, read_only_call
+from .permissions import CONTROL_TOOL_NAMES, WRITE_TOOLS, read_only_call
 
 _COMPLETED_JOURNAL_STATUSES = frozenset({"completed", "ok", "success"})
 _PENDING_JOURNAL_STATUSES = frozenset({"started", "unknown"})
@@ -159,11 +158,8 @@ class ProgressGuard:
         if is_readonly:
             read_streak += 1
             target, region = _extract_read_target_and_region(tool_name, arguments or {})
-            out_hash = (
-                hashlib.sha256(str(output or "").encode("utf-8")).hexdigest()[:16]
-                if output
-                else ""
-            )
+            out = str(output or "")
+            out_hash = f"{len(out)}:{out[:120]}:{out[-120:]}" if out else ""
             prev_region = (
                 (int(last_start), int(last_end))
                 if last_start is not None and last_end is not None
@@ -262,6 +258,22 @@ def _written_basenames_from_entry(entry: dict[str, Any]) -> list[str]:
     return names
 
 
+def extract_modified_files(journal: list[dict[str, Any]]) -> list[str]:
+    """Extract unique modified file basenames from succeeded write tool journal entries."""
+    files: list[str] = []
+    seen: set[str] = set()
+    for ev in journal or []:
+        if not isinstance(ev, dict):
+            continue
+        if _journal_tool_name(ev) not in WRITE_TOOLS or not _journal_succeeded(ev):
+            continue
+        for bn in _written_basenames_from_entry(ev):
+            if bn and bn not in seen:
+                seen.add(bn)
+                files.append(bn)
+    return files
+
+
 class DeliveryVerifier:
     """Verifies task readiness before marking a task as finished."""
 
@@ -291,60 +303,17 @@ class DeliveryVerifier:
                 f"仍有 {len(unresolved)} 条工具调用处于 started/unknown 状态，请先核对完成状态后再交付。"
             )
 
-        # 2. All plan steps must be completed or skipped
+        # 2. All plan steps must be done/completed/skipped
         incomplete_steps = [
-            s for s in (task.steps or []) if s.status not in {"completed", "skipped"}
+            s for s in (task.steps or []) if s.status not in {"done", "completed", "skipped"}
         ]
         if incomplete_steps:
             titles = ", ".join(s.title for s in incomplete_steps[:5])
             gaps.append(f"存在未完成或跳过的计划步骤：{titles}")
 
-        # 3. Post-write verification & summary coverage in executing non-readonly mode
-        mode = task.execution_settings.mode if task.execution_settings else "standard"
-        if task.phase == "executing" and mode != "readonly":
-            written_names: list[str] = []
-            last_write_idx = -1
-            for idx, ev in enumerate(journal or []):
-                tname = _journal_tool_name(ev)
-                if tname in WRITE_TOOLS and _journal_succeeded(ev):
-                    last_write_idx = idx
-                    for bn in _written_basenames_from_entry(ev):
-                        if bn and bn not in written_names:
-                            written_names.append(bn)
-
-            if last_write_idx >= 0:
-                missing_names = [bn for bn in written_names if bn not in summary_text]
-                if missing_names:
-                    gaps.append(
-                        f"最终交付摘要未提及已修改文件：{', '.join(missing_names[:8])}"
-                    )
-
-                verified_after_write = False
-                for ev in (journal or [])[last_write_idx + 1 :]:
-                    tname = _journal_tool_name(ev)
-                    if not tname or tname in CONTROL_TOOL_NAMES or tname in WRITE_TOOLS:
-                        continue
-                    if not _journal_succeeded(ev):
-                        continue
-                    ev_args = ev.get("arguments")
-                    if not isinstance(ev_args, dict):
-                        ev_args = ev.get("args") if isinstance(ev.get("args"), dict) else {}
-                    if (
-                        tname in READ_TOOLS
-                        or tname in CODE_TOOLS
-                        or read_only_call(tname, ev_args)
-                    ):
-                        verified_after_write = True
-                        break
-
-                if not verified_after_write:
-                    gaps.append(
-                        "最后一次文件写入后尚未执行读取复核或测试/命令验证，请先验证后再交付。"
-                    )
-
-        # 4. Final summary length check
-        if len(summary_text) < 10:
-            gaps.append("最终交付摘要内容过短（至少需要 10 个字符）。")
+        # 3. Non-empty final summary check
+        if not summary_text:
+            gaps.append("最终交付摘要不能为空。")
 
         return (len(gaps) == 0, gaps)
 
@@ -476,14 +445,25 @@ async def resolve_source_persona(
     return None
 
 
-def format_persona_prompt(persona: dict[str, Any] | None) -> str:
-    """Format resolved persona into an instruction block."""
+def format_persona_prompt(
+    persona: dict[str, Any] | None, *, compact: bool = False
+) -> str:
+    """Format resolved persona into an instruction block (optionally compact <=300 chars)."""
     if not persona:
         return ""
     prompt = str(persona.get("prompt") or persona.get("system_prompt") or "").strip()
     if not prompt:
         return ""
     name = str(persona.get("name") or persona.get("persona_id") or "默认人设").strip()
+    if compact:
+        header = f"[当前 Bot 人设：{name[:40]}]"
+        footer = "保持该人设自然语气，事实与风险清晰准确。"
+        flat = re.sub(r"\s+", " ", prompt).strip()
+        budget = 300 - len(header) - len(footer) - 2
+        if budget > 20:
+            snippet = flat[: budget - 1].rstrip() + "…" if len(flat) > budget else flat
+            return f"{header}\n{snippet}\n{footer}"[:300]
+        return f"{header}\n{footer}"[:300]
     return (
         f"[当前 Bot 人设：{name}]\n"
         f"{prompt}\n"

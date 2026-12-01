@@ -1,20 +1,20 @@
-"""Context engine for Agent Lab v1.0.0.
+"""Context engine for Agent Lab v1.1.0.
 
 Core design guarantees:
 1. 100% prefix cache stability: immutable static system prompt only; all mutable
    task/project/step/guidance state lives in user-turn wake messages.
 2. Compact 5 control tool schemas (< 2.6 KB JSON) for clean per-task cloning.
 3. One-shot ingress tool output truncation with disk pointer (never mutate history mid-cycle).
-4. Content-addressed SHA-256 incremental wake context (full on first/post-handoff, delta afterwards).
+4. Single-snapshot incremental wake context (`last_wake_snapshot.json`: full / delta / minimal).
 5. Archive-first handoff compaction (`ContextCompactor` + `StageContextManager`).
 """
 from __future__ import annotations
 
 import asyncio
 import copy
-import hashlib
 import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable
@@ -30,19 +30,23 @@ except Exception:  # pragma: no cover - optional outside AstrBot runtime
 
 logger = logging.getLogger("astrbot_plugin_agent_lab.context_engine")
 
-WAKE_PREFIX = "[Agent Lab 任务输入 "
+WAKE_PREFIX = "[Agent Lab 任务输入"
+MINIMAL_WAKE_PREFIX = "[继续]"
 HANDOFF_MARKER = "[Agent Lab 阶段交接记录]"
 RECEIPT_MARKER = "[Agent Lab 已完成操作事实]"
 
-_WAKE_DIGEST_RE = re.compile(re.escape(WAKE_PREFIX) + r"([0-9a-f]{64})\]\n")
+_CORE_PROTOCOL_LINES = (
+    "【Agent Lab 核心协议】\n"
+    "1. 两阶段工作区约束：planning 阶段仅只读调研并调用 `task_plan` 提交计划；获批后在 executing 阶段严格按 `authorized_roots` 推进，越界或高危操作通过 `task_approve` 或 `task_plan.scope_roots` 申请。\n"
+    "2. 任务控制工具：`task_plan`（立项/修订）、`task_progress`（报进度）、`task_ask`（向用户提问）、`task_approve`（请示审批）、`task_finish`（交付结束）。\n"
+    "3. 硬安全底线：严禁读取、输出或泄露敏感凭证（仅通过环境变量使用），严禁对大目录执行全匹配盲扫或绕过权限守卫。"
+)
 
-_STATIC_TASK_RULESET = (
-    "【Agent Lab 执行准则】\n"
-    "1. 两阶段：planning阶段可跨目录纯只读调研（严禁读取敏感凭证），调用task_plan提交计划待批；获批后在executing阶段按authorized_roots推进。\n"
-    "2. 控制工具：task_plan(定计划)、task_progress(报进度)、task_ask(提问)、task_approve(高危/越界审批)、task_finish(收尾)。\n"
-    "3. 修改本地文件优先局部精确编辑；严禁输出或泄露凭证值（仅通过环境变量使用）。\n"
-    "4. 严禁对工作区或大目录使用'.'/'.*'等全匹配盲扫；executing阶段遇[REVIEW]越界须调用task_approve批量申请或在task_plan.scope_roots声明，切勿试探其他目录。\n"
-    "5. 向用户发起task_plan或task_approve审批时，用非技术用户也能看懂的通俗人话写清“要做什么、影响哪些文件/功能、如何回退”。"
+DEFAULT_GUIDANCE_PROMPT = (
+    "【协作引导】\n"
+    "- 小改动或已在 Git 版本控制下的修改，**不要额外手工创建备份副本**，也无需往计划里硬塞备份步骤；\n"
+    "- 面向用户的立项说明、审批请示与最终交付用自然简明的中文沟通，说清目标、改动与验证结果即可；\n"
+    "- 多个只读文件/检索查询尽量合并并行调用，大文件优先按 `offset`/`limit` 分段读取，减少无效往返。"
 )
 
 TASK_CONTROL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -69,6 +73,7 @@ TASK_CONTROL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "constraints": {"type": "array", "items": {"type": "string"}},
                 "scope_roots": {"type": "array", "items": {"type": "string"}},
                 "summary": {"type": "string"},
+                "message": {"type": "string", "description": "可选：发给用户的简明立项说明"},
             },
             "required": ["steps"],
         },
@@ -78,13 +83,18 @@ TASK_CONTROL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "parameters": {
             "type": "object",
             "properties": {
-                "step_id": {"type": "string"},
+                "step_id": {"type": "string", "description": "当前步骤 ID"},
                 "status": {
                     "type": "string",
-                    "enum": ["pending", "running", "completed", "skipped"],
+                    "enum": ["running", "done", "skipped", "failed"],
+                    "description": "当前步骤状态",
                 },
-                "summary": {"type": "string"},
-                "next_step_id": {"type": "string"},
+                "summary": {"type": "string", "description": "步骤进展或结果简述"},
+                "next_step_id": {
+                    "type": "string",
+                    "description": "仅当当前步骤已 done/skipped 时传入下一步 ID",
+                },
+                "message": {"type": "string", "description": "可选：同步给用户的简明进度说明"},
             },
             "required": ["step_id", "status"],
         },
@@ -96,7 +106,7 @@ TASK_CONTROL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "properties": {
                 "question": {"type": "string"},
                 "options": {"type": "array", "items": {"type": "string"}},
-                "recommendation": {"type": "string"},
+                "context": {"type": "string", "description": "提问背景或补充说明"},
             },
             "required": ["question"],
         },
@@ -106,27 +116,24 @@ TASK_CONTROL_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "parameters": {
             "type": "object",
             "properties": {
-                "operation": {"type": "string"},
-                "reason": {"type": "string"},
-                "impact": {"type": "string"},
-                "rollback": {"type": "string"},
-                "operations_json": {
-                    "type": "string",
-                    "description": "JSON array of {tool_name, arguments}",
-                },
+                "summary": {"type": "string", "description": "操作摘要（简明说明要做什么及影响范围）"},
+                "reason": {"type": "string", "description": "申请审批的原因"},
+                "tool_name": {"type": "string", "description": "待执行的工具名（可选）"},
+                "arguments": {"type": "object", "description": "待执行工具的参数（可选）"},
+                "message": {"type": "string", "description": "可选：发给用户的简明审批请示"},
             },
-            "required": ["operation", "reason"],
+            "required": ["summary", "reason"],
         },
     },
     "task_finish": {
-        "description": "核对完成条件并提交最终总结结束任务。",
+        "description": "提交最终交付总结并结束任务。",
         "parameters": {
             "type": "object",
             "properties": {
-                "final_summary": {"type": "string"},
-                "verified_conditions": {"type": "array", "items": {"type": "string"}},
+                "summary": {"type": "string", "description": "最终交付总结（说明改动、结果与验证）"},
+                "message": {"type": "string", "description": "可选：发给用户的最终交付说明"},
             },
-            "required": ["final_summary"],
+            "required": ["summary"],
         },
     },
 }
@@ -193,16 +200,23 @@ def build_static_system_prompt(
     NEVER includes mutable per-task or per-project fields (`project_summary`,
     `project_task_prompt`, `steps`, `guidance`, or `task_id`).
     """
+    guidance_text = (
+        str(getattr(profile, "editable_guidance_prompt", "") or "").strip()
+        or DEFAULT_GUIDANCE_PROMPT
+    )
     sections: list[str] = []
+    seen: set[str] = set()
     for part in (
         persona_text,
-        _STATIC_TASK_RULESET,
+        _CORE_PROTOCOL_LINES,
+        guidance_text,
         getattr(profile, "system_prompt", "") or "",
         getattr(profile, "task_prompt", "") or "",
         host_skills_text,
     ):
-        cleaned = str(part or "").strip()
-        if cleaned:
+        cleaned = re.sub(r"\n{3,}", "\n\n", str(part or "").strip())
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
             sections.append(cleaned)
     return "\n\n".join(sections)
 
@@ -212,32 +226,27 @@ def build_static_system_prompt(
 def truncate_tool_output(
     raw_text: str,
     *,
-    cap_bytes: int = 14_336,
+    cap_bytes: int = 12_288,
     saved_path: str = "",
 ) -> str:
-    """Truncate oversized tool output once at ingress, preserving head+tail and disk pointer."""
+    """Truncate oversized tool output once at ingress with a concise disk pointer."""
     text = str(raw_text or "")
     encoded = text.encode("utf-8")
     total_bytes = len(encoded)
     if total_bytes <= cap_bytes:
         return text
 
-    total_lines = max(1, len(text.splitlines()))
-    head_budget = max(1, int(cap_bytes * 0.70))
-    tail_budget = max(1, int(cap_bytes * 0.20))
+    target_path = saved_path or "未提供路径"
+    reserve = len(f"\n\n[已截断: 显示前 {total_bytes} / 共 {total_bytes} 字节，完整输出见 {target_path}]".encode("utf-8"))
+    head_budget = max(1, cap_bytes - reserve) if cap_bytes > reserve + 64 else max(1, int(cap_bytes * 0.85))
 
     head_raw = encoded[:head_budget].decode("utf-8", errors="ignore")
     last_nl = head_raw.rfind("\n")
-    head_text = head_raw[:last_nl] if last_nl > 0 else head_raw
+    head_text = (head_raw[:last_nl] if last_nl > 0 else head_raw).rstrip("\n")
 
-    tail_raw = encoded[-tail_budget:].decode("utf-8", errors="ignore")
-    first_nl = tail_raw.find("\n")
-    tail_text = tail_raw[first_nl + 1 :] if 0 <= first_nl < len(tail_raw) - 1 else tail_raw
-
-    target_path = saved_path or "未提供路径"
-    pointer = f"[输出已截断，完整内容({total_bytes}B/{total_lines}行)已保存至: {target_path}，可按行号分段读取]"
-    parts = [p for p in (head_text.rstrip("\n"), pointer, tail_text.lstrip("\n")) if p]
-    return "\n\n".join(parts)
+    shown_bytes = len(head_text.encode("utf-8"))
+    pointer = f"[已截断: 显示前 {shown_bytes} / 共 {total_bytes} 字节，完整输出见 {target_path}]"
+    return f"{head_text}\n\n{pointer}" if head_text else pointer
 
 
 # ── Message & Token Helpers ──────────────────────────────────────────────────
@@ -309,7 +318,17 @@ def estimate_tokens(obj: Any) -> int:
     return max(1, (utf8_len + char_len + 7) // 8)
 
 
-# ── Content-Addressed SHA-256 Wake Message ───────────────────────────────────
+# ── Single-Snapshot Incremental Wake Message ─────────────────────────────────
+
+def _norm_path_key(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return os.path.normcase(str(Path(text).resolve(strict=False)))
+    except (OSError, ValueError, RuntimeError):
+        return os.path.normcase(os.path.normpath(text))
+
 
 def prepare_wake_message(
     store: AgentLabStore,
@@ -321,8 +340,26 @@ def prepare_wake_message(
     authorized_creds: list[CredentialMeta] | None = None,
     approved_receipts: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Build full or incremental delta wake context addressed by SHA-256 digest."""
+    """Build full, delta, or minimal wake context using a single `last_wake_snapshot.json`."""
     authorized_roots = execution_roots(task)
+    auth_root_keys = {_norm_path_key(r) for r in authorized_roots if _norm_path_key(r)}
+    exec_cwd_key = _norm_path_key(task.execution_cwd)
+    sw_key = _norm_path_key(task.session_workspace_root)
+    session_ws = (
+        task.session_workspace_root
+        if (
+            task.session_workspace_root
+            and sw_key
+            and sw_key != exec_cwd_key
+            and sw_key not in auth_root_keys
+        )
+        else ""
+    )
+    candidate_roots = [
+        r
+        for r in (task.scope_roots or [])
+        if str(r or "").strip() and _norm_path_key(r) not in auth_root_keys
+    ]
     cred_meta_list = [
         {
             "id": c.credential_id,
@@ -332,103 +369,119 @@ def prepare_wake_message(
         }
         for c in (authorized_creds or [])
     ]
+    compact_steps = [
+        {
+            "id": s.id,
+            "title": s.title,
+            "status": s.status,
+            **({"stage": s.stage} if s.stage else {}),
+        }
+        for s in task.steps
+    ]
+    steer_items = list(getattr(task, "pending_steer", None) or task.guidance or [])
+    pending_questions = [
+        {"question_id": q.question_id, "question": q.question, "options": list(q.options)}
+        for q in task.questions
+        if q.status == "pending"
+    ]
+    answered_questions = [
+        {"question_id": q.question_id, "question": q.question, "answer": q.answer}
+        for q in task.questions
+        if q.status == "answered"
+    ]
+
     raw_snapshot: dict[str, Any] = {
         "task_id": task.task_id,
         "phase": task.phase,
         "goal": task.goal,
-        "brief": task.brief,
-        "completion_conditions": list(task.completion_conditions),
-        "steps": [
-            {
-                "id": s.id,
-                "title": s.title,
-                "status": s.status,
-                "stage": s.stage,
-            }
-            for s in task.steps
-        ],
+        "execution_cwd": task.execution_cwd,
+        "authorized_roots": authorized_roots,
+        "permission_mode": task.execution_settings.mode,
+    }
+    optional_fields: dict[str, Any] = {
         "current_step_id": task.current_step_id,
-        "constraints": list(task.constraints),
-        "guidance": list(task.guidance),
         "plan_version": task.version,
         "approved_version": task.approved_version,
         "input_revision": task.input_revision,
-        "permission_mode": task.execution_settings.mode,
-        "authorized_roots": authorized_roots,
-        "session_workspace_root": task.session_workspace_root,
-        "execution_cwd": task.execution_cwd,
+        "brief": task.brief,
+        "completion_conditions": list(task.completion_conditions),
+        "steps": compact_steps,
+        "constraints": list(task.constraints),
+        "pending_steer": steer_items,
+        "session_workspace_root": session_ws,
         "project_task_prompt": project_task_prompt,
-        "project_summary": (
-            {"reference_only": "仅供参考的项目摘要（非当前任务指令）", "content": project_summary}
-            if project_summary
-            else ""
-        ),
+        "project_summary": project_summary,
         "available_credentials": cred_meta_list,
-        "pending_questions": [
-            {"question_id": q.question_id, "question": q.question, "options": list(q.options)}
-            for q in task.questions
-            if q.status == "pending"
-        ],
-        "answered_questions": [
-            {"question_id": q.question_id, "question": q.question, "answer": q.answer}
-            for q in task.questions
-            if q.status == "answered"
-        ],
+        "pending_questions": pending_questions,
+        "answered_questions": answered_questions,
     }
-    if task.phase == "planning" and task.scope_roots:
-        raw_snapshot["candidate_scope_roots"] = list(task.scope_roots)
+    for k, v in optional_fields.items():
+        if v:
+            raw_snapshot[k] = v
+    if task.phase == "planning" and candidate_roots:
+        raw_snapshot["candidate_scope_roots"] = candidate_roots
+
     snapshot: dict[str, Any] = store.redact_secrets(raw_snapshot)
-    canonical = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-    wake_dir = store.task_wake_dir(task.umo, task.task_id)
-    wake_dir.mkdir(parents=True, exist_ok=True)
-    snap_path = wake_dir / f"{digest}.json"
-    store._write_json(snap_path, snapshot)
+    task_dir = store.task_dir(task.umo, task.task_id)
+    task_dir.mkdir(parents=True, exist_ok=True)
+    snap_path = task_dir / "last_wake_snapshot.json"
 
-    prev_digest = ""
+    has_prior_wake = False
     for item in reversed(contexts or []):
         text = _extract_text(_msg_to_dict(item).get("content"))
-        if HANDOFF_MARKER in text and not _WAKE_DIGEST_RE.search(text):
+        is_wake = (WAKE_PREFIX in text) or text.startswith(MINIMAL_WAKE_PREFIX)
+        if HANDOFF_MARKER in text and not is_wake:
             break
-        match = _WAKE_DIGEST_RE.search(text)
-        if match:
-            prev_digest = match.group(1)
+        if is_wake:
+            has_prior_wake = True
             break
         if HANDOFF_MARKER in text:
             break
 
     previous: dict[str, Any] | None = None
-    if prev_digest:
-        prev_path = wake_dir / f"{prev_digest}.json"
-        if prev_path.is_file():
-            loaded = store._read_json(prev_path, None)
-            if isinstance(loaded, dict):
-                previous = loaded
+    if has_prior_wake and snap_path.is_file():
+        loaded = store._read_json(snap_path, None)
+        if isinstance(loaded, dict):
+            previous = loaded
 
+    store._write_json(snap_path, snapshot)
     receipts = store.redact_secrets(list(approved_receipts)) if approved_receipts else []
 
     if previous is None:
         full_payload = dict(snapshot)
         if receipts:
             full_payload["approved_receipts"] = receipts
-        msg = f"{WAKE_PREFIX}{digest}]\n{json.dumps(full_payload, ensure_ascii=False)}"
-        return msg, {"mode": "full", "digest": digest, "chars": len(msg)}
-
-    changes = {k: v for k, v in snapshot.items() if previous.get(k) != v}
-    if not changes and not receipts:
-        delta_payload: dict[str, Any] = {
-            "continue_step": task.current_step_id,
-            "phase": task.phase,
-            "state": "无新指令，继续当前阶段推进。",
+        msg = f"{WAKE_PREFIX}]\n{json.dumps(full_payload, ensure_ascii=False)}"
+        return msg, {
+            "mode": "full",
+            "chars": len(msg),
+            "estimated_tokens": estimate_tokens(msg),
+            "changed_keys": sorted(snapshot.keys()),
         }
-    else:
-        delta_payload = {"changes": changes}
-        if receipts:
-            delta_payload["approved_receipts"] = receipts
 
-    msg = f"{WAKE_PREFIX}{digest}]\n{json.dumps(delta_payload, ensure_ascii=False)}"
-    return msg, {"mode": "delta", "digest": digest, "chars": len(msg)}
+    changed_keys = sorted(k for k in snapshot if snapshot.get(k) != previous.get(k))
+    if not changed_keys and not receipts:
+        step_label = task.current_step_id or "无"
+        msg = f"{MINIMAL_WAKE_PREFIX} 当前步骤: {step_label} | 阶段: {task.phase}"
+        return msg, {
+            "mode": "minimal",
+            "chars": len(msg),
+            "estimated_tokens": estimate_tokens(msg),
+            "changed_keys": [],
+        }
+
+    changes = {k: snapshot[k] for k in changed_keys}
+    delta_payload: dict[str, Any] = {"changes": changes}
+    if receipts:
+        delta_payload["approved_receipts"] = receipts
+    msg = f"{WAKE_PREFIX}]\n{json.dumps(delta_payload, ensure_ascii=False)}"
+    return msg, {
+        "mode": "delta",
+        "chars": len(msg),
+        "estimated_tokens": estimate_tokens(msg),
+        "changed_keys": changed_keys,
+    }
 
 
 # ── History Structural Grouping & Sanitization ───────────────────────────────
@@ -912,6 +965,7 @@ class StageContextManager:
         self.provider = provider
         self.inner = inner
         self.compactor = compactor or ContextCompactor()
+        self.continuity = task.execution_settings.continuity
         self.static_system_prompt = static_system_prompt
         self.tool_schemas = tool_schemas
         if prompt_tokens is not None:
@@ -973,20 +1027,33 @@ class StageContextManager:
         reloaded = self.store.load_task(self.umo, self.task_id)
         task = reloaded or self.task
         self.task = task
+        self.continuity = task.execution_settings.continuity
 
         limit = self._effective_limit(task)
         tokens = self.count_tokens(messages, trusted_token_usage=trusted_token_usage)
-        pending_reason = str((task.continuity_state or {}).get("pending_reason") or "").strip()
+        prev_estimated = int(task.usage.last_estimated_tokens or 0)
+        new_estimated = max(prev_estimated, tokens)
+        task.usage.last_estimated_tokens = new_estimated
 
-        should_compact = tokens >= limit or pending_reason in {"stage_changed", "stage_completed"}
-        if not should_compact:
+        cstate = dict(task.continuity_state or {})
+        pending_reason = str(cstate.get("pending_reason") or "").strip()
+        min_handoff_ratio = float(getattr(self.continuity, "min_handoff_ratio", 0.6) or 0.6)
+        stage_pending = pending_reason in {"stage_changed", "stage_completed"}
+
+        if tokens >= limit:
+            reason = pending_reason if stage_pending else "token_limit"
+        elif stage_pending and tokens >= int(limit * min_handoff_ratio):
+            reason = pending_reason
+        else:
+            dirty = new_estimated != prev_estimated
+            if stage_pending:
+                cstate["pending_reason"] = ""
+                task.continuity_state = cstate
+                dirty = True
+            if dirty:
+                self.store.save_task(task)
             return messages
 
-        reason = (
-            pending_reason
-            if pending_reason in {"stage_changed", "stage_completed"}
-            else "token_limit"
-        )
         had_message_objs = any(not isinstance(m, dict) and hasattr(m, "model_dump") for m in messages)
         dict_msgs = [_msg_to_dict(m) for m in messages]
         system_msgs = [m for m in dict_msgs if str(m.get("role") or "") == "system"]
@@ -1008,8 +1075,10 @@ class StageContextManager:
 
 __all__ = [
     "ContextCompactor",
+    "DEFAULT_GUIDANCE_PROMPT",
     "HANDOFF_MARKER",
     "HandoffError",
+    "MINIMAL_WAKE_PREFIX",
     "RECEIPT_MARKER",
     "StageContextManager",
     "TASK_CONTROL_TOOL_SCHEMAS",

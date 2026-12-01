@@ -1,9 +1,8 @@
-"""Permission checks, path scope guards, and credential exfiltration protection for Agent Lab v1.0.1."""
+"""Permission checks, path scope guards, and credential exfiltration protection for Agent Lab v1.1.0."""
 from __future__ import annotations
 
 import ast
 import fnmatch
-import hashlib
 import json
 import os
 import re
@@ -108,6 +107,21 @@ _SENSITIVE_EXACT_NAMES = frozenset(
     }
 )
 _SENSITIVE_EXTS = frozenset({".pem", ".key", ".p12", ".pfx"})
+_NON_SECRET_CODE_DOC_EXTS = frozenset(
+    {".py", ".js", ".ts", ".md", ".txt", ".html", ".css", ".rst"}
+)
+_HARMLESS_DEVICE_PATHS = frozenset(
+    {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "nul", "nul:"}
+)
+_SAFE_REDIR_RE = re.compile(
+    r"(?:^|(?<=[\s;&|]))"
+    r"(?:"
+    r"(?:[012]?>>?|&>>?)\s*(?:'(?:/dev/(?:null|stdout|stderr|stdin)|nul:?)'|\"(?:/dev/(?:null|stdout|stderr|stdin)|nul:?)\"|/dev/(?:null|stdout|stderr|stdin)|nul:?)"
+    r"|[012]?>&[12]"
+    r")"
+    r"(?=\s|$|[;&|])",
+    re.IGNORECASE,
+)
 _SENSITIVE_KEY_STEM_RE = re.compile(
     r"^(?:id_rsa|id_ecdsa|id_ed25519)(?:\.(?!pub$).+)?$", re.IGNORECASE
 )
@@ -206,9 +220,16 @@ def _resolve_path_safe(raw: str, base_dir: Path | None = None) -> Path | None:
         return None
 
 
+def _is_harmless_device_path(raw: str) -> bool:
+    s = str(raw or "").strip().strip("'\"").replace("\\", "/").lower()
+    return s in _HARMLESS_DEVICE_PATHS
+
+
 def execution_roots(task: TaskMeta) -> list[str]:
     """Return deduplicated valid absolute execution roots for a task."""
     candidates: list[str] = []
+    if task.execution_cwd:
+        candidates.append(task.execution_cwd)
     if task.execution_settings and task.execution_settings.roots:
         candidates.extend(task.execution_settings.roots)
     if task.authorized_scope_roots:
@@ -442,10 +463,11 @@ def read_only_call(tool_name: str, arguments: dict[str, Any]) -> bool:
     if not command:
         return False
 
-    if any(ch in command for ch in ("`", "$", ">", "<", "(", ")", "\n", "\r", "\x00")):
+    cleaned = _SAFE_REDIR_RE.sub(" ", command)
+    if any(ch in cleaned for ch in ("`", "$", ">", "<", "(", ")", "\n", "\r", "\x00")):
         return False
 
-    segments = _split_shell_segments(command)
+    segments = _split_shell_segments(cleaned)
     if not segments:
         return False
 
@@ -459,6 +481,9 @@ _SEARCH_SAFETY_HINT = (
     "禁止使用全匹配退化正则（如 '.' / '.*' / '^'），或对含 node_modules / "
     "超过 2000 条目的大目录执行无过滤全量搜索；列目录请改用 astrbot_list_directory，"
     "检索内容请限定具体子目录、具体关键词与 glob 过滤。"
+)
+_DEGENERATE_REGEX_HINT = (
+    "退化全匹配正则；请改用具体关键词/文件名 glob，或直接用列目录/shell ls 查看目录结构"
 )
 _DEGENERATE_SEARCH_PATTERNS = frozenset(
     {
@@ -521,15 +546,15 @@ def _is_degenerate_search_pattern(pattern: str) -> str:
     text = str(pattern or "").strip()
     text = re.sub(r"\(\?[aiLmsux-]+\)", "", text).strip()
     if not text or text in _DEGENERATE_SEARCH_PATTERNS:
-        return "退化全匹配正则。" + _SEARCH_SAFETY_HINT
+        return _DEGENERATE_REGEX_HINT
     if len(text) > 4096:
-        return "搜索正则超过安全长度上限。" + _SEARCH_SAFETY_HINT
+        return "搜索正则超过安全长度上限；请改用更具体的关键词或文件名 glob"
     if _has_empty_regex_branch(text):
-        return "含空分支的退化全匹配正则。" + _SEARCH_SAFETY_HINT
+        return "含空分支的" + _DEGENERATE_REGEX_HINT
     try:
         # Testing the empty input is bounded and catches zero-count quantifiers.
         if re.compile(text).search("") is not None:
-            return "可匹配空字符串的退化全匹配正则。" + _SEARCH_SAFETY_HINT
+            return "可匹配空字符串的" + _DEGENERATE_REGEX_HINT
     except (re.error, ValueError, OverflowError, RecursionError):
         # Other runtimes may support additional regex syntax; keep static checks.
         pass
@@ -569,7 +594,7 @@ def _is_degenerate_search_pattern(pattern: str) -> str:
         elif char not in ".^$*+?{}[]()|\\" and not char.isspace():
             return ""
         index += 1
-    return "正则缺少具体字面字符。" + _SEARCH_SAFETY_HINT
+    return "缺少具体字面字符的" + _DEGENERATE_REGEX_HINT
 
 
 def _scan_dir_exceeds_limit(
@@ -846,7 +871,7 @@ def _check_search_resource_safety(
         return ""
     args = arguments or {}
     if tool_name == "astrbot_grep_tool":
-        if args.get("cwd"):
+        if str(args.get("cwd") or "").strip():
             return "astrbot_grep_tool 不支持 cwd 参数，请直接传目标路径"
         reason = _is_degenerate_search_pattern(str(args.get("pattern") or ""))
         if reason:
@@ -855,7 +880,14 @@ def _check_search_resource_safety(
         return _check_shell_search_safety(_extract_shell_command(args), args, task)
     if has_rg_binary is None:
         has_rg_binary = shutil.which("rg") is not None
-    raw_path = str(args.get("path") or task.execution_cwd or task.session_workspace_root or ".")
+    has_cwd = isinstance(args.get("cwd"), str) and bool(args.get("cwd").strip())
+    raw_path = str(
+        args.get("path")
+        or ("." if has_cwd else "")
+        or task.execution_cwd
+        or task.session_workspace_root
+        or "."
+    )
     return _search_target_safety_reason(
         raw_path, str(args.get("glob") or ""), args, task, has_rg_binary=has_rg_binary
     )
@@ -1055,12 +1087,16 @@ def _is_sensitive_path(path_str: str) -> bool:
     low = name.lower()
     if low in _SENSITIVE_DIR_NAMES or low in _SENSITIVE_EXACT_NAMES:
         return True
-    if low.startswith(".env") or "credential" in low or "secret" in low:
+    if low.startswith(".env"):
         return True
     if low.startswith(("id_rsa", "id_ecdsa", "id_ed25519")):
         return True
     _, ext = os.path.splitext(low)
     if ext in _SENSITIVE_EXTS:
+        return True
+    if ("credential" in low or "secret" in low) and not (
+        ext in _NON_SECRET_CODE_DOC_EXTS or low.endswith("_schema.json")
+    ):
         return True
     return False
 
@@ -1122,9 +1158,11 @@ def _is_allowed_tool_result_read(
     return "tool_results" in rel.parts and path.suffix.lower() in _TOOL_RESULT_EXTS
 
 
-def _extract_arg_paths(arguments: dict[str, Any]) -> list[str]:
+def _extract_arg_paths(arguments: dict[str, Any], *, skip_keys: set[str] | None = None) -> list[str]:
     out: list[str] = []
     for key in _PATH_ARG_KEYS:
+        if skip_keys and key in skip_keys:
+            continue
         val = arguments.get(key)
         if isinstance(val, str) and val.strip():
             out.append(val.strip())
@@ -1133,6 +1171,34 @@ def _extract_arg_paths(arguments: dict[str, Any]) -> list[str]:
                 if isinstance(item, str) and item.strip():
                     out.append(item.strip())
     return out
+
+
+def _glob_static_prefix_under_roots(
+    raw_path: str, base_dir: Path | None, roots: list[Path]
+) -> bool:
+    """Return True if a wildcard path has its static prefix under an authorized root with no '..' tail."""
+    if not roots or not any(ch in raw_path for ch in "*?["):
+        return False
+    norm = raw_path.replace("\\", "/")
+    parts = norm.split("/")
+    prefix_parts: list[str] = []
+    wildcard_idx = len(parts)
+    for idx, part in enumerate(parts):
+        if any(ch in part for ch in "*?["):
+            wildcard_idx = idx
+            break
+        prefix_parts.append(part)
+    if ".." in parts[wildcard_idx:]:
+        return False
+    prefix_str = "/".join(prefix_parts)
+    if not prefix_str:
+        prefix_str = "/" if norm.startswith("/") else "."
+    elif len(prefix_parts) == 1 and re.fullmatch(r"[A-Za-z]:", prefix_str):
+        prefix_str = prefix_str + "/"
+    resolved_prefix = _resolve_path_safe(prefix_str, base_dir=base_dir)
+    if resolved_prefix is None:
+        return False
+    return any(_is_under_root(resolved_prefix, root) for root in roots)
 
 
 def _looks_like_path_token(tok: str) -> bool:
@@ -1166,7 +1232,7 @@ def _extract_shell_paths_and_destructive(
     # Extract redirection targets like > file, >> file, < file
     for m in re.finditer(r"(?:>>?|<)\s*([^\s;&|]+)", command):
         target = m.group(1).strip("'\"")
-        if target:
+        if target and not target.startswith("&") and not _is_harmless_device_path(target):
             raw_paths.append(target)
 
     segments = _split_shell_segments(command.replace("\n", ";"))
@@ -1246,10 +1312,11 @@ def _extract_shell_paths_and_destructive(
                 destructive.extend(sub_destructive)
 
         if cmd == "cd" and operands:
-            raw_paths.append(operands[0])
+            if not _is_harmless_device_path(operands[0]):
+                raw_paths.append(operands[0])
         else:
             for op in operands:
-                if _looks_like_path_token(op):
+                if not _is_harmless_device_path(op) and _looks_like_path_token(op):
                     raw_paths.append(op)
 
         # Destructive command checks
@@ -1380,7 +1447,7 @@ def full_guard(
         return (f"工具 {tool_name} 已被当前方案禁用", [])
 
     args = arguments or {}
-    if tool_name == "astrbot_grep_tool" and args.get("cwd"):
+    if tool_name == "astrbot_grep_tool" and str(args.get("cwd") or "").strip():
         return ("astrbot_grep_tool 不支持 cwd 参数，请直接传目标路径", [])
     exfil = is_credential_exfiltration(tool_name, args, authorized_env_vars or [])
     if exfil:
@@ -1390,7 +1457,7 @@ def full_guard(
     outside_paths: list[str] = []
     seen_outside: set[str] = set()
 
-    raw_paths = _extract_arg_paths(args)
+    raw_paths = _extract_arg_paths(args, skip_keys={"cwd"})
 
     # Extract paths & destructive ops from shell / python code
     if tool_name in _SHELL_TOOLS:
@@ -1418,23 +1485,50 @@ def full_guard(
     roots_str = execution_roots(task)
     roots = [Path(r) for r in roots_str]
 
-    base_dir: Path | None = None
-    if explicit_cwd:
-        base_dir = _resolve_path_safe(explicit_cwd)
-    elif task.execution_cwd:
-        base_dir = _resolve_path_safe(task.execution_cwd)
-    elif task.session_workspace_root:
-        base_dir = _resolve_path_safe(task.session_workspace_root)
-    elif roots:
-        base_dir = roots[0]
+    task_base = (
+        _resolve_path_safe(task.execution_cwd)
+        or _resolve_path_safe(task.session_workspace_root)
+        or (roots[0] if roots else None)
+    )
+    base_dir: Path | None = (
+        _resolve_path_safe(explicit_cwd, base_dir=task_base)
+        if explicit_cwd
+        else task_base
+    )
 
     sensitive_hits: list[str] = []
     if tool_name == "astrbot_grep_tool" and _is_sensitive_glob(str(args.get("glob") or "")):
         sensitive_hits.append(str(args["glob"]))
     resolved_paths: list[str] = []
+
+    if explicit_cwd and not _is_harmless_device_path(explicit_cwd):
+        raw_paths.append(explicit_cwd)
+        if is_sensitive_path(explicit_cwd) or (
+            any(ch in explicit_cwd for ch in "*?[") and _is_sensitive_glob(explicit_cwd)
+        ):
+            sensitive_hits.append(explicit_cwd)
+        if base_dir is not None:
+            resolved_paths.append(str(base_dir))
+            if _is_sensitive_path(str(base_dir)) and explicit_cwd not in sensitive_hits:
+                sensitive_hits.append(explicit_cwd)
+            if roots and not allow_outside_readonly:
+                if not any(_is_under_root(base_dir, root) for root in roots) and not _is_allowed_tool_result_read(
+                    tool_name, base_dir, storage_root
+                ):
+                    key = _normalize_path_key(base_dir)
+                    if key not in seen_outside:
+                        seen_outside.add(key)
+                        outside_paths.append(str(base_dir))
+
     for rp in raw_paths:
+        if explicit_cwd and rp == explicit_cwd:
+            continue
+        if _is_harmless_device_path(rp):
+            continue
         if is_sensitive_path(rp) or (any(ch in rp for ch in "*?[") and _is_sensitive_glob(rp)):
             sensitive_hits.append(rp)
+        if roots and not allow_outside_readonly and _glob_static_prefix_under_roots(rp, base_dir, roots):
+            continue
         resolved = _resolve_path_safe(rp, base_dir=base_dir)
         if resolved is None:
             continue
@@ -1552,38 +1646,107 @@ def assess_call(
         return ("review", reason, outside)
 
     if effective_risk == "high" and mode != "full":
+        has_user_high_override = bool(
+            profile
+            and profile.tool_risk_overrides
+            and profile.tool_risk_overrides.get(tool_name) == "high"
+        )
+        if (
+            safe_readonly
+            and mode == "standard"
+            and tool_name == "astrbot_execute_shell"
+            and not has_user_high_override
+        ):
+            return ("allow", "", [])
         return ("review", f"高风险工具 {tool_name} 需要审批", [])
 
     return ("allow", "", [])
 
 
+def _normalize_path_str_for_match(raw: str) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    if not s:
+        return ""
+    if s.startswith("//"):
+        s = "//" + re.sub(r"/+", "/", s[2:])
+    else:
+        s = re.sub(r"/+", "/", s)
+    if len(s) > 1 and not re.fullmatch(r"[A-Za-z]:/", s):
+        s = s.rstrip("/")
+    if s.startswith("./") and len(s) > 2:
+        s = s[2:]
+    return s
+
+
+def _normalize_args_for_match(arguments: Any) -> Any:
+    if isinstance(arguments, dict):
+        norm: dict[str, Any] = {}
+        for k in sorted(arguments.keys(), key=lambda x: str(x)):
+            v = arguments[k]
+            ks = str(k)
+            if ks in _PATH_ARG_KEYS:
+                if isinstance(v, str):
+                    norm[ks] = _normalize_path_str_for_match(v)
+                elif isinstance(v, (list, tuple)):
+                    norm[ks] = [
+                        _normalize_path_str_for_match(i) if isinstance(i, str) else _normalize_args_for_match(i)
+                        for i in v
+                    ]
+                else:
+                    norm[ks] = _normalize_args_for_match(v)
+            else:
+                norm[ks] = _normalize_args_for_match(v)
+        return norm
+    if isinstance(arguments, (list, tuple)):
+        return [_normalize_args_for_match(item) for item in arguments]
+    if isinstance(arguments, (str, int, float, bool)) or arguments is None:
+        return arguments
+    return str(arguments)
+
+
 def call_signature(
     tool_name: str,
-    arguments: dict[str, Any],
-    workspace: str,
-    plan_version: int,
+    arguments: dict[str, Any] | None = None,
+    workspace: str | TaskMeta = "",
+    plan_version: int = 0,
+    *,
+    task: TaskMeta | None = None,
 ) -> str:
-    """Compute canonical SHA-256 signature for an approved tool call."""
+    """Return canonical JSON key for an approved tool call (ignores plan_version drift)."""
+    _ = workspace, plan_version, task
     payload = {
-        "tool": tool_name,
-        "args": arguments or {},
-        "workspace": workspace,
-        "plan_version": plan_version,
+        "tool": str(tool_name or "").strip(),
+        "args": _normalize_args_for_match(arguments or {}),
     }
-    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
+def _approved_item_matches(item: dict[str, Any], target_sig: str) -> bool:
+    if item.get("execution_status") not in {"", "pending", None}:
+        return False
+    item_sig = item.get("signature") or item.get("call_signature")
+    if item_sig and item_sig == target_sig:
+        return True
+    item_tool = str(item.get("tool") or item.get("tool_name") or item.get("name") or "").strip()
+    item_args = item.get("arguments")
+    if not isinstance(item_args, dict):
+        item_args = item.get("args") if isinstance(item.get("args"), dict) else {}
+    return bool(item_tool) and call_signature(item_tool, item_args) == target_sig
 
 
 def matches_approved_call(
-    task: TaskMeta,
+    task_or_item: TaskMeta | dict[str, Any],
     tool_name: str,
-    arguments: dict[str, Any],
-) -> tuple[str, int] | None:
-    """Return (approval_id, call_index) if an approved, unconsumed tool_batch entry matches."""
-    workspace = task.session_workspace_root or task.execution_cwd or ""
-    sig = call_signature(tool_name, arguments or {}, workspace, task.version)
+    arguments: dict[str, Any] | None = None,
+    task: TaskMeta | None = None,
+) -> tuple[str, int] | bool | None:
+    """Match an approved tool call against either a single item dict or a TaskMeta."""
+    _ = task
+    sig = call_signature(tool_name, arguments or {})
+    if isinstance(task_or_item, dict):
+        return _approved_item_matches(task_or_item, sig)
 
-    for apr in task.approvals:
+    for apr in task_or_item.approvals:
         if (
             apr.approval_type != "tool_batch"
             or apr.status != "approved"
@@ -1593,16 +1756,6 @@ def matches_approved_call(
         for idx, item in enumerate(apr.calls or []):
             if not isinstance(item, dict):
                 continue
-            if item.get("execution_status") not in {"", "pending", None}:
-                continue
-            item_sig = item.get("signature") or item.get("call_signature")
-            if not item_sig:
-                item_tool = str(item.get("tool") or item.get("tool_name") or "")
-                item_args = item.get("arguments")
-                if not isinstance(item_args, dict):
-                    item_args = item.get("args") if isinstance(item.get("args"), dict) else {}
-                item_ws = apr.workspace_root or workspace
-                item_sig = call_signature(item_tool, item_args, item_ws, apr.plan_version)
-            if item_sig == sig:
+            if _approved_item_matches(item, sig):
                 return (apr.approval_id, idx)
     return None

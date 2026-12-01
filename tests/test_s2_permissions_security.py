@@ -308,7 +308,8 @@ def test_credential_vault_zero_exposure_and_exfiltration_blocking(lab_env):
         captured_env.update(env or {})
         return (
             f"pushed with {raw_secret} | b64={b64_secret} | "
-            f"special={special_secret} | url={url_special}"
+            f"special={special_secret} | url={url_special} | "
+            + ("ok_" * 400)
         )
 
     shell_tool = make_tool(
@@ -394,7 +395,9 @@ def test_approval_binding_one_shot_execution_no_double_approval_and_tamper_rejec
     reloaded = lab_env.store.find_task_by_id(task.task_id)
     assert reloaded.approvals[-1].status == "consumed"
     assert reloaded.approvals[-1].calls[0]["execution_status"] == "consumed"
-    assert reloaded.usage.tool_calls == 1, "resume_approved_batch must preserve invoke_tool's usage.tool_calls increment!"
+    assert reloaded.usage.tool_calls == 2
+    assert reloaded.usage.tool_calls_ok == 1
+    assert reloaded.usage.tool_calls_blocked == 1
 
     # Re-issuing with tampered args OR re-issuing same args after consumption is blocked!
     tampered_args = {"path": str(lab_env.tmp_path / "evil.txt"), "content": "hello"}
@@ -403,3 +406,154 @@ def test_approval_binding_one_shot_execution_no_double_approval_and_tamper_rejec
     with pytest.raises(OperationBlocked):
         asyncio.run(lab_env.engine.bridge.invoke_tool(None, tool, exact_args, task.task_id))
     assert exec_count == 1
+
+
+def test_v110_workspace_priority_and_no_duplicate_scope_approval(lab_env, monkeypatch):
+    import astrbot.core.tools.computer_tools.util as comp_util
+
+    proj_ws = lab_env.tmp_path / "project_ws"
+    host_ws = lab_env.tmp_path / "host_ws"
+    extra_root = lab_env.tmp_path / "extra_root"
+    for d in (proj_ws, host_ws, extra_root):
+        d.mkdir(parents=True, exist_ok=True)
+
+    proj = lab_env.store.save_project(
+        {
+            "title": "Workspace Priority",
+            "profile_id": "full_autonomous",
+            "workspace_dir": str(proj_ws),
+        }
+    )
+    task = asyncio.run(
+        lab_env.engine.start_task(
+            "aiocqhttp:FriendMessage:ws_prio",
+            "Verify workspace priority",
+            project_id=proj.project_id,
+            scope_roots=[str(extra_root)],
+        )
+    )
+    assert os.path.normcase(task.execution_cwd) == os.path.normcase(os.path.normpath(str(proj_ws)))
+    assert os.path.normcase(os.path.normpath(str(extra_root))) in {
+        os.path.normcase(r) for r in task.authorized_scope_roots
+    }
+
+    monkeypatch.setattr(
+        lab_env.ctx,
+        "get_config",
+        lambda umo="": {"provider_settings": {"computer_use_runtime": "local"}},
+    )
+
+    async def _fake_host_ws(_ctx_wrapper):
+        return host_ws
+
+    monkeypatch.setattr(comp_util, "workspace_root_for_context", _fake_host_ws)
+    refreshed = asyncio.run(lab_env.engine.bridge.refresh_workspace(None, task))
+    assert os.path.normcase(refreshed.session_workspace_root) == os.path.normcase(str(host_ws.resolve()))
+    assert os.path.normcase(refreshed.execution_cwd) == os.path.normcase(os.path.normpath(str(proj_ws)))
+
+    plan_res = asyncio.run(
+        lab_env.engine.submit_plan(
+            task.task_id,
+            [{"id": "s1", "title": "Execute inside pre-authorized root"}],
+            scope_roots=[str(extra_root)],
+        )
+    )
+    assert plan_res["ok"] is True
+    assert plan_res["needs_approval"] is False
+    assert plan_res["auto_approved"] is True
+    assert plan_res["phase"] == "executing"
+
+
+def test_v110_dev_null_shell_whitelist_and_lightweight_auto_approval(lab_env):
+    from agent_lab.permissions import read_only_call
+
+    for cmd in (
+        "ls 2>/dev/null",
+        "rg foo . 2>/dev/null",
+        "git status 2>&1",
+        "cat readme.txt >/dev/null",
+        "ls 2>nul",
+    ):
+        assert read_only_call("astrbot_execute_shell", {"command": cmd}) is True, cmd
+
+    for unsafe in ("ls > out.txt", "rm -rf /tmp/x 2>/dev/null"):
+        assert read_only_call("astrbot_execute_shell", {"command": unsafe}) is False, unsafe
+
+    proj = lab_env.store.save_project(
+        {
+            "title": "Lightweight Policy",
+            "profile_id": "full_autonomous",
+            "workspace_dir": str(lab_env.workspace),
+        }
+    )
+    t_auto = asyncio.run(
+        lab_env.engine.start_task(
+            "aiocqhttp:FriendMessage:lw_auto",
+            "Auto approve routine plan",
+            project_id=proj.project_id,
+        )
+    )
+    res_auto = asyncio.run(
+        lab_env.engine.submit_plan(
+            t_auto.task_id,
+            [{"id": "s1", "title": "Inspect and edit workspace"}],
+        )
+    )
+    assert res_auto["ok"] is True and res_auto["needs_approval"] is False
+    assert res_auto["auto_approved"] is True and res_auto["phase"] == "executing"
+
+    new_dir = str(lab_env.tmp_path / "outside_new")
+    res_expand = asyncio.run(
+        lab_env.engine.submit_plan(
+            t_auto.task_id,
+            [{"id": "s2", "title": "Read outside dir"}],
+            scope_roots=[new_dir],
+        )
+    )
+    assert res_expand["ok"] is True and res_expand["needs_approval"] is True
+    assert res_expand["wait_reason"] == "need_plan_approval"
+
+
+def test_standard_mode_allows_safe_readonly_shell_and_keeps_mutating_or_override_in_review(lab_env):
+    task = _make_task(lab_env.workspace, mode="standard", phase="executing")
+    std_profile = lab_env.store.get_profile("default", strict=True)
+
+    for cmd in ("ls 2>/dev/null", "git status", "git diff HEAD~1"):
+        decision, reason, _ = assess_call(
+            "astrbot_execute_shell",
+            {"command": cmd},
+            task,
+            profile=std_profile,
+            risk="high",
+            storage_root=lab_env.store.root,
+        )
+        assert decision == "allow", f"Expected allow for {cmd}, got {decision}: {reason}"
+
+    # Mutating shell commands still require review in standard mode
+    for mut_cmd in ("python -B -m unittest", "echo hi > out.txt", "rm -rf /tmp/x"):
+        decision, _, _ = assess_call(
+            "astrbot_execute_shell",
+            {"command": mut_cmd},
+            task,
+            profile=std_profile,
+            risk="high",
+            storage_root=lab_env.store.root,
+        )
+        assert decision == "review", f"Expected review for mutating {mut_cmd}"
+
+    # Explicit user tool_risk_overrides={"astrbot_execute_shell": "high"} must still require review
+    strict_profile = Profile(
+        profile_id="std_shell_high",
+        name="Explicit High Shell",
+        permission_mode="standard",
+        tool_risk_overrides={"astrbot_execute_shell": "high"},
+    )
+    decision, _, _ = assess_call(
+        "astrbot_execute_shell",
+        {"command": "ls 2>/dev/null"},
+        task,
+        profile=strict_profile,
+        risk="high",
+        storage_root=lab_env.store.root,
+    )
+    assert decision == "review"

@@ -924,9 +924,48 @@ def test_frontend_classic_ui_contract_dirty_form_bridge_and_no_native_dialogs():
     # 5. Versioned v1 API endpoints, cache-bust query params, breadcrumb bar, and profile delete rule
     for ep in ("/api/v1/health", "/api/v1/state", "/api/v1/workspace", "/api/v1/profiles", "/api/v1/credentials"):
         assert ep in store_js, f"store.js missing versioned endpoint {ep}"
-    for asset in ("classic.css?v=1.0.1", "store.js?v=1.0.1", "classic-view.js?v=1.0.1"):
+    for asset in ("classic.css?v=1.1.0", "store.js?v=1.1.0", "classic-view.js?v=1.1.0"):
         assert asset in index_html, f"index.html missing cache-busted asset {asset}"
     assert "cl-breadcrumb-bar" in classic_js and "cl-breadcrumb-bar" in classic_css
     assert "cl-view-animate" in classic_js and "cl-view-animate" in classic_css
     assert "prefers-reduced-motion" in classic_css
     assert 'profile_id === "default"' not in classic_js
+
+
+def test_v110_delete_task_and_delete_project_cleanup_ended_and_active(tmp_path: Path):
+    import pytest
+
+    store = AgentLabStore(tmp_path / "data")
+    engine = TaskEngine(store, context=None, config={})
+    umo = "aiocqhttp:FriendMessage:del_v110"
+    proj = store.save_project({"title": "Delete Cleanup", "source_umo": umo}, select_for_umo=umo)
+
+    t_run = asyncio.run(engine.start_task(umo, "running task", project_id=proj.project_id))
+    with pytest.raises(ValueError):
+        asyncio.run(engine.delete_task(t_run.task_id, force_stop=False))
+
+    del_run = asyncio.run(engine.delete_task(t_run.task_id, force_stop=True))
+    assert del_run["deleted"] is True
+    assert not store.ended_path(t_run.task_id).exists()
+    assert not store.active_task_path(umo).exists()
+    assert store.find_task_by_id(t_run.task_id) is None
+
+    # Create one finished task (with ended/ fence) + one running task (active_task.json) under project
+    t_done = asyncio.run(engine.start_task(umo, "done task", project_id=proj.project_id))
+    asyncio.run(engine.stop(t_done.task_id, reason="done"))
+    assert store.ended_path(t_done.task_id).exists()
+
+    t_active = asyncio.run(engine.start_task(umo, "active task", project_id=proj.project_id))
+    assert store.active_task_path(umo).exists()
+
+    with pytest.raises(ValueError):
+        asyncio.run(engine.delete_project(proj.project_id, force_stop=False))
+
+    del_proj = asyncio.run(engine.delete_project(proj.project_id, force_stop=True))
+    assert del_proj["deleted"] is True
+    assert del_proj["deleted_tasks"] == 2
+    assert not store.ended_path(t_done.task_id).exists()
+    assert not store.ended_path(t_active.task_id).exists()
+    assert not store.active_task_path(umo).exists()
+    assert not store.project_dir(proj.project_id).exists()
+    assert store.list_tasks(project_id=proj.project_id) == []
