@@ -1,4 +1,4 @@
-"""Core data models for Agent Lab v1.1.0.
+"""Core data models for Agent Lab v1.1.1.
 
 Single Source of Truth:
 - No canvas nodes/edges, no workflow_data triplication, no dead legacy fields.
@@ -175,7 +175,6 @@ class Profile:
     permission_mode: str = "standard"    # readonly | standard | full
     approval_policy: str = "standard"    # lightweight | standard | strict
     core_tools_only: bool = True         # mount only core engineering + control tools unless explicitly enabled
-    compact_persona: bool = True         # use concise persona voice in background task mode
     include_host_skills: bool = False    # do not dump unrelated daily host skills into background turns
     editable_guidance_prompt: str = ""   # empty means use default guidance prompt from context_engine.py
     plugin_blacklist: list[str] = field(default_factory=list)
@@ -199,7 +198,6 @@ class Profile:
             "permission_mode": self.permission_mode,
             "approval_policy": self.approval_policy,
             "core_tools_only": self.core_tools_only,
-            "compact_persona": self.compact_persona,
             "include_host_skills": self.include_host_skills,
             "editable_guidance_prompt": self.editable_guidance_prompt,
             "plugin_blacklist": list(self.plugin_blacklist),
@@ -237,7 +235,6 @@ class Profile:
             permission_mode=mode,
             approval_policy=approval_policy,
             core_tools_only=bool(d.get("core_tools_only", True)),
-            compact_persona=bool(d.get("compact_persona", True)),
             include_host_skills=bool(d.get("include_host_skills", False)),
             editable_guidance_prompt=str(d.get("editable_guidance_prompt") or "").strip()[:6000],
             plugin_blacklist=_str_list(d.get("plugin_blacklist"), limit=200),
@@ -262,7 +259,6 @@ def default_profiles() -> list[Profile]:
             permission_mode="standard",
             approval_policy="standard",
             core_tools_only=True,
-            compact_persona=True,
             include_host_skills=False,
             budget=BudgetConfig(max_total_ticks=40, max_total_seconds=1800, native_steps=24),
             continuity=ContinuityConfig(context_tokens=100_000, context_percent=55, summary_chars=5000, ingress_cap_bytes=12_288),
@@ -275,7 +271,6 @@ def default_profiles() -> list[Profile]:
             permission_mode="readonly",
             approval_policy="lightweight",
             core_tools_only=True,
-            compact_persona=True,
             include_host_skills=False,
             task_prompt="本方案为只读模式：专注信息搜集、代码审计与结构化结论，不做任何文件修改。",
             budget=BudgetConfig(max_total_ticks=25, max_total_seconds=900, native_steps=20),
@@ -289,7 +284,6 @@ def default_profiles() -> list[Profile]:
             permission_mode="full",
             approval_policy="lightweight",
             core_tools_only=True,
-            compact_persona=True,
             include_host_skills=False,
             budget=BudgetConfig(max_total_ticks=80, max_total_seconds=3600, native_steps=32),
             continuity=ContinuityConfig(context_tokens=128_000, context_percent=55, summary_chars=6000, ingress_cap_bytes=12_288),

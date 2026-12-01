@@ -1,4 +1,4 @@
-"""Unified WebUI Backend & Standalone Quart Server for Agent Lab v1.1.0.
+"""Unified WebUI Backend & Standalone Quart Server for Agent Lab v1.1.1.
 
 Provides:
 - `@admin_api` auth guard supporting both AstrBot Dashboard mode (`g.username` /
@@ -720,7 +720,7 @@ def admin_api(func: Callable[..., Any]) -> Callable[..., Any]:
 class WebUIController:
     """Unified business logic controller for AstrBot Dashboard & Standalone Quart WebUI."""
 
-    VERSION = "1.1.0"
+    VERSION = "1.1.1"
 
     def __init__(
         self,
@@ -1649,7 +1649,7 @@ class WebUIController:
             for key in ("system_prompt", "task_prompt", "editable_guidance_prompt"):
                 if key in raw_draft and raw_draft[key] is not None:
                     merged[key] = str(raw_draft[key])
-            for bkey in ("compact_persona", "include_host_skills"):
+            for bkey in ("include_host_skills",):
                 if bkey in raw_draft and raw_draft[bkey] is not None:
                     merged[bkey] = _coerce_bool(raw_draft[bkey], bool(merged.get(bkey)))
         temp_profile = Profile.from_dict(merged)
@@ -1722,9 +1722,7 @@ class WebUIController:
                 ),
             }
 
-        persona_text = format_persona_prompt(
-            persona, compact=bool(getattr(temp_profile, "compact_persona", True))
-        )
+        persona_text = format_persona_prompt(persona)
 
         host_skills_text = ""
         if bool(getattr(temp_profile, "include_host_skills", False)):
@@ -1801,12 +1799,12 @@ class WebUIController:
                         payload["approval_policy"] = ap
                     else:
                         return _err("审批策略 approval_policy 必须是 lightweight、standard 或 strict。", 400)
-            for bkey in ("core_tools_only", "compact_persona", "include_host_skills"):
+            for bkey in ("core_tools_only", "include_host_skills"):
                 if bkey in payload:
                     if payload[bkey] is None:
                         payload.pop(bkey, None)
                     else:
-                        payload[bkey] = _coerce_bool(payload[bkey], True if bkey != "include_host_skills" else False)
+                        payload[bkey] = _coerce_bool(payload[bkey], bkey == "core_tools_only")
             if "editable_guidance_prompt" in payload:
                 if payload["editable_guidance_prompt"] is None:
                     payload["editable_guidance_prompt"] = ""
@@ -1989,9 +1987,9 @@ class StandaloneWebUIServer:
             fallback = (
                 "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
                 "<meta name='agent-lab-api-base' content='/api' />"
-                "<title>Agent Lab v1.1.0</title></head>"
+                "<title>Agent Lab v1.1.1</title></head>"
                 "<body style='font-family:sans-serif;padding:2rem;'>"
-                "<h2>Agent Lab v1.1.0 WebUI 后端已就绪</h2>"
+                "<h2>Agent Lab v1.1.1 WebUI 后端已就绪</h2>"
                 "<p>未找到前端静态文件 <code>pages/agent-lab/index.html</code>。</p>"
                 "<p>API 健康检查：<a href='/api/health'>/api/health</a> · "
                 "状态接口：<a href='/api/state'>/api/state</a></p>"

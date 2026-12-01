@@ -9,7 +9,7 @@ import {
   isEmbeddedBridge,
   requestResize,
   setAuthToken,
-} from "./api.js?v=1.1.0";
+} from "./api.js?v=1.1.1";
 
 const POLL_INTERVAL_MS = 10000;
 
@@ -155,7 +155,7 @@ class AgentLabUIStore {
     this.health = null;
 
     this.state = {
-      version: "1.1.0",
+      version: "1.1.1",
       preview_mode: false,
       default_guidance_prompt: "",
       project_usage: {},
@@ -381,7 +381,7 @@ class AgentLabUIStore {
         : { total_projects: projects.length, total_tasks: tasks.length, total_bytes: 0, projects: [] };
 
     return {
-      version: String(s.version || "1.1.0"),
+      version: String(s.version || "1.1.1"),
       preview_mode: Boolean(s.preview_mode),
       default_guidance_prompt: String(s.default_guidance_prompt || ""),
       project_usage: s.project_usage && typeof s.project_usage === "object" ? s.project_usage : {},

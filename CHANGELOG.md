@@ -5,6 +5,12 @@ All notable changes to **Agent Lab** (`astrbot_plugin_agent_lab`) will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-02
+
+### Removed
+- **Compact Persona Truncation (`compact_persona`)**: Removed the `compact_persona` profile field, the 300-character persona truncation path in `format_persona_prompt`, backend API handling (`webui_api.py` / `bridge.py`), and the WebUI toggle (`#prof-compact-persona`). Background isolated tasks now always preserve the source Bot's full persona inside the immutable KV-cached static system prompt prefix to maintain consistent Bot identity.
+- Legacy `profiles.json` files containing `"compact_persona"` remain safely loadable (unknown key ignored) and are cleaned up on next save.
+
 ## [1.1.0] - 2026-12-01
 
 ### Added

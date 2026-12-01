@@ -1,4 +1,4 @@
-"""AstrBot bridge for Agent Lab v1.1.0.
+"""AstrBot bridge for Agent Lab v1.1.1.
 
 Handles:
 - Isolated per-task toolset construction (never mutating global ToolManager tools)
@@ -2486,9 +2486,7 @@ class AstrBotBridge:
         provider_settings = (cfg or {}).get("provider_settings", {}) if isinstance(cfg, dict) else {}
         persona_res = resolve_source_persona(ctx, task.umo, provider_settings)
         persona = await persona_res if inspect.isawaitable(persona_res) else persona_res
-        persona_prompt = format_persona_prompt(
-            persona, compact=bool(getattr(profile, "compact_persona", True))
-        )
+        persona_prompt = format_persona_prompt(persona)
 
         if bool(getattr(profile, "include_host_skills", False)):
             skills_res = format_host_skills_prompt(ctx, cfg, persona)

@@ -1,4 +1,4 @@
-"""Context engine for Agent Lab v1.1.0.
+"""Context engine for Agent Lab v1.1.1.
 
 Core design guarantees:
 1. 100% prefix cache stability: immutable static system prompt only; all mutable

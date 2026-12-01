@@ -1,4 +1,4 @@
-"""Progress loop guard, delivery verification, host persona/skills helpers, and admin shortcuts for Agent Lab v1.1.0."""
+"""Progress loop guard, delivery verification, host persona/skills helpers, and admin shortcuts for Agent Lab v1.1.1."""
 from __future__ import annotations
 
 import inspect
@@ -445,25 +445,14 @@ async def resolve_source_persona(
     return None
 
 
-def format_persona_prompt(
-    persona: dict[str, Any] | None, *, compact: bool = False
-) -> str:
-    """Format resolved persona into an instruction block (optionally compact <=300 chars)."""
+def format_persona_prompt(persona: dict[str, Any] | None) -> str:
+    """Format resolved persona into an instruction block preserving full voice."""
     if not persona:
         return ""
     prompt = str(persona.get("prompt") or persona.get("system_prompt") or "").strip()
     if not prompt:
         return ""
     name = str(persona.get("name") or persona.get("persona_id") or "默认人设").strip()
-    if compact:
-        header = f"[当前 Bot 人设：{name[:40]}]"
-        footer = "保持该人设自然语气，事实与风险清晰准确。"
-        flat = re.sub(r"\s+", " ", prompt).strip()
-        budget = 300 - len(header) - len(footer) - 2
-        if budget > 20:
-            snippet = flat[: budget - 1].rstrip() + "…" if len(flat) > budget else flat
-            return f"{header}\n{snippet}\n{footer}"[:300]
-        return f"{header}\n{footer}"[:300]
     return (
         f"[当前 Bot 人设：{name}]\n"
         f"{prompt}\n"

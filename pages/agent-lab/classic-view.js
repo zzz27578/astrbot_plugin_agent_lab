@@ -1,5 +1,5 @@
 /**
- * Unified Cold-Minimalist Classic WebUI for Agent Lab v1.1.0.
+ * Unified Cold-Minimalist Classic WebUI for Agent Lab v1.1.1.
  * Pure vanilla ES module with AbortController cleanup, XSS-safe esc(),
  * zero native dialogs, and 100% API alignment with WebUIController.
  */
@@ -14,8 +14,8 @@ import {
   statusLabel,
   taskPendingInfo,
   waitReasonLabel,
-} from "./store.js?v=1.1.0";
-import { requestResize } from "./api.js?v=1.1.0";
+} from "./store.js?v=1.1.1";
+import { requestResize } from "./api.js?v=1.1.1";
 
 const NAV_ITEMS = [
   { id: "projects", label: "项目与任务" },
@@ -1184,8 +1184,6 @@ export function mountClassicView(store) {
     profileDraft.approval_policy = viewEl.querySelector("#prof-approval-policy")?.value || "standard";
     const coreToolsEl = viewEl.querySelector("#prof-core-tools-only");
     if (coreToolsEl) profileDraft.core_tools_only = Boolean(coreToolsEl.checked);
-    const compactPersonaEl = viewEl.querySelector("#prof-compact-persona");
-    if (compactPersonaEl) profileDraft.compact_persona = Boolean(compactPersonaEl.checked);
     const hostSkillsEl = viewEl.querySelector("#prof-include-host-skills");
     if (hostSkillsEl) profileDraft.include_host_skills = Boolean(hostSkillsEl.checked);
     profileDraft.system_prompt = viewEl.querySelector("#prof-sys-prompt")?.value || "";
@@ -1501,13 +1499,6 @@ export function mountClassicView(store) {
                   <span>
                     <strong>后台仅挂载工程核心工具</strong>
                     <div class="cl-hint"><code>core_tools_only</code> · 默认开启，减少无关工具 schema 占用</div>
-                  </span>
-                </label>
-                <label class="cl-check-card">
-                  <input id="prof-compact-persona" type="checkbox" ${draft.compact_persona !== false ? "checked" : ""} />
-                  <span>
-                    <strong>后台精简人设</strong>
-                    <div class="cl-hint"><code>compact_persona</code> · 压缩日常 Persona 提示词体积</div>
                   </span>
                 </label>
                 <label class="cl-check-card">
@@ -3023,7 +3014,6 @@ export function mountClassicView(store) {
             system_prompt: profileDraft.system_prompt || "",
             task_prompt: profileDraft.task_prompt || "",
             editable_guidance_prompt: profileDraft.editable_guidance_prompt || "",
-            compact_persona: profileDraft.compact_persona !== false,
             include_host_skills: Boolean(profileDraft.include_host_skills),
           });
           promptPreviewState = {
