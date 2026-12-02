@@ -1,4 +1,4 @@
-"""Progress loop guard, delivery verification, host persona/skills helpers, and admin shortcuts for Agent Lab v1.1.1."""
+"""Progress loop guard, delivery verification, host persona/skills helpers, and admin shortcuts for Agent Lab v1.2.0."""
 from __future__ import annotations
 
 import inspect

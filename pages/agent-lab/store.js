@@ -9,7 +9,7 @@ import {
   isEmbeddedBridge,
   requestResize,
   setAuthToken,
-} from "./api.js?v=1.1.1";
+} from "./api.js?v=1.2.0";
 
 const POLL_INTERVAL_MS = 10000;
 
@@ -155,7 +155,7 @@ class AgentLabUIStore {
     this.health = null;
 
     this.state = {
-      version: "1.1.1",
+      version: "1.2.0",
       preview_mode: false,
       default_guidance_prompt: "",
       project_usage: {},

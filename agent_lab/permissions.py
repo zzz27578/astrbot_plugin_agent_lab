@@ -1,4 +1,4 @@
-"""Permission checks, path scope guards, and credential exfiltration protection for Agent Lab v1.1.1."""
+"""Permission checks, path scope guards, and credential exfiltration protection for Agent Lab v1.2.0."""
 from __future__ import annotations
 
 import ast

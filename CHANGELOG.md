@@ -5,6 +5,17 @@ All notable changes to **Agent Lab** (`astrbot_plugin_agent_lab`) will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-02
+
+### Changed
+- **AstrBot 4.30.0 Pure Adaptation**:
+  - Updated `agent_lab/bridge.py` to import `FunctionToolExecutor` directly from `astrbot.core.astr_agent_runtime.tool_executor`, `AstrAgentContext` from `astrbot.core.astr_agent_runtime.context`, and `workspace_root_for_context` from `astrbot.core.astr_agent_runtime.tools.computer_tools.util`, removing all legacy pre-4.30 module paths.
+  - Updated `_AstrFunctionToolExecutor._get_runtime_computer_tools(runtime, booter)` call to match AstrBot 4.30.0's two-argument signature (eliminating silent `TypeError` degradation when collecting runtime computer tools).
+  - Updated `_safe_local_grep` to enforce AstrBot 4.30.0's role-keyed `computer_use_local_permissions` policy (`filesystem_scope`: `none` / `workspace` / `host`).
+  - Removed deprecated `@register(...)` decorator in `main.py` in favor of pure `metadata.yaml` + `class AgentLabPlugin(Star)`, eliminating AstrBot 4.30.0 `DeprecationWarning`.
+  - Updated `metadata.yaml` with `astrbot_version: ">=4.30.0,<5"`, `category: agent`, and `links`.
+  - Updated `tests/test_s2_permissions_security.py` to `astrbot.core.astr_agent_runtime.tools.computer_tools.util` and added AstrBot 4.30.0 runtime bridge regression coverage.
+
 ## [1.1.1] - 2026-12-02
 
 ### Removed

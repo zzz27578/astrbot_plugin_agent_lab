@@ -1,4 +1,4 @@
-"""AstrBot Plugin: Agent Lab v1.1.1 — Hidden Isolated Long-Task Toolbox.
+"""AstrBot Plugin: Agent Lab v1.2.0 — Hidden Isolated Long-Task Toolbox.
 
 Design principles:
 - Daily chat zero-pollution: NO global skill injection; idle state exposes ONLY 1 tool
@@ -17,10 +17,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-from astrbot.api import AstrBotConfig, star
+from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star
 
 try:
     from .agent_lab.engine import TaskEngine
@@ -63,13 +63,6 @@ def _data_dir() -> Path:
         return Path(__file__).resolve().parent / "data"
 
 
-@register(
-    PLUGIN_NAME,
-    "zzz27578",
-    "隐藏式隔离长任务工具箱：日常零污染、后台自主规划审批执行、方案与加密凭证库及双风格 WebUI。",
-    "1.1.1",
-    "https://github.com/zzz27578/astrbot_plugin_agent_lab",
-)
 class AgentLabPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -90,7 +83,7 @@ class AgentLabPlugin(Star):
         if _bool_cfg(self.config, "cleanup_legacy_global_skill", True):
             self._deactivate_legacy_global_skill()
         await self._start_standalone_webui()
-        logger.info("[AgentLab] v1.1.1 initialized (hidden-toolbox mode)")
+        logger.info("[AgentLab] v1.2.0 initialized (hidden-toolbox mode)")
 
     async def terminate(self):
         stop_fn = getattr(self.engine, "stop_all", None) or getattr(self.engine, "close", None)
@@ -99,7 +92,7 @@ class AgentLabPlugin(Star):
         if self.webui_server:
             await self.webui_server.stop()
             self.webui_server = None
-        logger.info("[AgentLab] v1.1.1 terminated")
+        logger.info("[AgentLab] v1.2.0 terminated")
 
     def _deactivate_legacy_global_skill(self) -> None:
         """Stop v0.4.x auto-installed global `agent-mode` skill from polluting daily chat."""
@@ -243,7 +236,7 @@ class AgentLabPlugin(Star):
     async def _handle_command(self, event: AstrMessageEvent, tail: str) -> str:
         if not tail or tail in {"help", "帮助"}:
             return (
-                "Agent Lab v1.1.1（隐藏式隔离长任务工具箱）\n"
+                "Agent Lab v1.2.0（隐藏式隔离长任务工具箱）\n"
                 "/al start <目标> — 新建并启动隔离后台任务（先只读探索再出计划）\n"
                 "/al status — 查看当前活跃任务状态\n"
                 "/al approve / reject [理由] — 批准或拒绝待审批计划/高危操作\n"

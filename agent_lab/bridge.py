@@ -1,4 +1,4 @@
-"""AstrBot bridge for Agent Lab v1.1.1.
+"""AstrBot bridge for Agent Lab v1.2.0.
 
 Handles:
 - Isolated per-task toolset construction (never mutating global ToolManager tools)
@@ -95,8 +95,10 @@ try:
     from astrbot.core.agent.tool_executor import (
         BaseFunctionToolExecutor as _AstrBaseFunctionToolExecutor,
     )
-    from astrbot.core.astr_agent_context import AstrAgentContext as _AstrAgentContext
-    from astrbot.core.astr_agent_tool_exec import (
+    from astrbot.core.astr_agent_runtime.context import (
+        AstrAgentContext as _AstrAgentContext,
+    )
+    from astrbot.core.astr_agent_runtime.tool_executor import (
         FunctionToolExecutor as _AstrFunctionToolExecutor,
     )
     from astrbot.core.message.message_event_result import (
@@ -1281,7 +1283,7 @@ class AstrBotBridge:
             return task
 
         try:
-            from astrbot.core.tools.computer_tools.util import (
+            from astrbot.core.astr_agent_runtime.tools.computer_tools.util import (
                 workspace_root_for_context,
             )
         except Exception:
@@ -1360,11 +1362,11 @@ class AstrBotBridge:
                 booter = (psettings.get("sandbox") or {}).get("booter")
                 if runtime in {"local", "sandbox"}:
                     rt_tools = _AstrFunctionToolExecutor._get_runtime_computer_tools(
-                        runtime, tool_mgr, booter
+                        runtime, booter
                     )
                     candidates.extend(rt_tools.values())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("[AgentLab] Failed to collect runtime computer tools: %s", exc)
         return candidates
 
     def _build_control_tool(self, name: str, schema: dict[str, Any]) -> Any:
@@ -1864,7 +1866,7 @@ class AstrBotBridge:
         return f"{snippet}\n\n{footer}" if snippet else footer
 
     async def _safe_local_grep(
-        self, arguments: dict[str, Any], task: TaskMeta
+        self, arguments: dict[str, Any], task: TaskMeta, event: Any = None
     ) -> tuple[str, bool] | None:
         """Replace only the host local grep; other runtimes keep their tools."""
         import shutil
@@ -1891,7 +1893,23 @@ class AstrBotBridge:
             if not target.is_absolute():
                 target = base / target
             target = target.resolve()
-            if settings.get("computer_use_local_permissions") == "workspace":
+            local_perms = settings.get("computer_use_local_permissions")
+            role = (
+                "admin"
+                if (event is None or getattr(event, "role", "admin") == "admin")
+                else "member"
+            )
+            if isinstance(local_perms, dict):
+                role_policy = local_perms.get(role)
+                fs_scope = str(
+                    (role_policy.get("filesystem_scope") if isinstance(role_policy, dict) else None)
+                    or ("host" if role == "admin" else "workspace")
+                )
+            else:
+                fs_scope = "host" if role == "admin" else "workspace"
+            if fs_scope == "none":
+                return "Local filesystem access is disabled by host policy.", True
+            if fs_scope == "workspace":
                 allowed_roots = [Path(r).resolve() for r in execution_roots(task)]
                 if task.session_workspace_root:
                     ws = Path(task.session_workspace_root).resolve()
@@ -2163,7 +2181,7 @@ class AstrBotBridge:
 
         try:
             local_result = (
-                await self._safe_local_grep(exec_args, task)
+                await self._safe_local_grep(exec_args, task, event)
                 if tool_name == "astrbot_grep_tool"
                 else None
             )

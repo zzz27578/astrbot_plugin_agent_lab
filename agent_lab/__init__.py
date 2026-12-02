@@ -1,4 +1,4 @@
-"""Agent Lab v1.1.1 core package."""
+"""Agent Lab v1.2.0 core package."""
 from .models import (
     ApprovalRequest,
     BudgetConfig,

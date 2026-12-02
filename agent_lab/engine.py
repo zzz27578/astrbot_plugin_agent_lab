@@ -1,4 +1,4 @@
-"""Core TaskEngine orchestration for Agent Lab v1.1.1.
+"""Core TaskEngine orchestration for Agent Lab v1.2.0.
 
 Implements:
 - Two-Phase Lifecycle (planning with read-only tools -> grounded plan -> executing)

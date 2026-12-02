@@ -409,7 +409,7 @@ def test_approval_binding_one_shot_execution_no_double_approval_and_tamper_rejec
 
 
 def test_v110_workspace_priority_and_no_duplicate_scope_approval(lab_env, monkeypatch):
-    import astrbot.core.tools.computer_tools.util as comp_util
+    import astrbot.core.astr_agent_runtime.tools.computer_tools.util as comp_util
 
     proj_ws = lab_env.tmp_path / "project_ws"
     host_ws = lab_env.tmp_path / "host_ws"
@@ -557,3 +557,91 @@ def test_standard_mode_allows_safe_readonly_shell_and_keeps_mutating_or_override
         storage_root=lab_env.store.root,
     )
     assert decision == "review"
+
+
+def test_v120_astrbot_430_runtime_bridge_and_local_permissions(lab_env, monkeypatch):
+    from types import SimpleNamespace
+    from astrbot.core.astr_agent_runtime.context import AstrAgentContext
+    from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+    from agent_lab import bridge as bridge_mod
+    from agent_lab.guards import resolve_source_persona
+
+    # 1. Bridge binds directly to AstrBot 4.30 runtime classes (zero silent fallback)
+    assert bridge_mod._AstrFunctionToolExecutor is FunctionToolExecutor
+    assert bridge_mod._AstrAgentContext is AstrAgentContext
+
+    # 2. _collect_host_tools uses 4.30 two-arg _get_runtime_computer_tools(runtime, booter)
+    task = asyncio.run(
+        lab_env.engine.start_task(
+            "aiocqhttp:FriendMessage:rt430",
+            "Verify AstrBot 4.30 runtime computer tools",
+            scope_roots=[str(lab_env.workspace)],
+        )
+    )
+    monkeypatch.setattr(
+        lab_env.ctx,
+        "get_config",
+        lambda umo="": {
+            "provider_settings": {
+                "computer_use_runtime": "local",
+                "computer_use_local_permissions": {
+                    "admin": {
+                        "allow_execution": True,
+                        "allow_network": True,
+                        "filesystem_scope": "workspace",
+                    },
+                    "member": {
+                        "allow_execution": False,
+                        "allow_network": False,
+                        "filesystem_scope": "none",
+                    },
+                },
+            }
+        },
+    )
+    collected = lab_env.engine.bridge._collect_host_tools(task, None)
+    collected_names = {getattr(t, "name", "") for t in collected}
+    assert {
+        "astrbot_file_read_tool",
+        "astrbot_file_write_tool",
+        "astrbot_file_edit_tool",
+        "astrbot_grep_tool",
+        "astrbot_execute_shell",
+        "astrbot_execute_python",
+    }.issubset(collected_names)
+
+    # 3. _safe_local_grep enforces AstrBot 4.30 role-keyed computer_use_local_permissions
+    outside_dir = lab_env.tmp_path / "outside_430_grep"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    (outside_dir / "note.txt").write_text("SECRET_430\n", encoding="utf-8")
+    admin_ev = SimpleNamespace(role="admin", unified_msg_origin=task.umo)
+    member_ev = SimpleNamespace(role="member", unified_msg_origin=task.umo)
+
+    res_admin = asyncio.run(
+        lab_env.engine.bridge._safe_local_grep(
+            {"pattern": "SECRET_430", "path": str(outside_dir), "glob": "*.txt"},
+            task,
+            admin_ev,
+        )
+    )
+    assert res_admin is not None and res_admin[1] is True and "outside" in res_admin[0]
+
+    res_member = asyncio.run(
+        lab_env.engine.bridge._safe_local_grep(
+            {"pattern": "SECRET_430", "path": str(lab_env.workspace), "glob": "*.txt"},
+            task,
+            member_ev,
+        )
+    )
+    assert res_member is not None and res_member[1] is True and "disabled" in res_member[0]
+
+    # 4. resolve_source_persona works with AstrBot 4.30 keyword-only signature & 3-tuple return
+    class _PM430:
+        async def resolve_selected_persona(self, *, umo, platform_name):
+            return ("mo", {"name": "mo", "prompt": "You are Mo."}, False)
+
+    fake_ctx = SimpleNamespace(persona_manager=_PM430(), platform_manager=None)
+    resolved = asyncio.run(resolve_source_persona(fake_ctx, task.umo, {}))
+    assert resolved is not None
+    assert resolved["name"] == "mo"
+    assert resolved["prompt"] == "You are Mo."

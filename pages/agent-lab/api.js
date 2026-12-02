@@ -1,5 +1,5 @@
 /**
- * Shared API client for Agent Lab v1.1.1.
+ * Shared API client for Agent Lab v1.2.0.
  *
  * Supports BOTH:
  * 1. AstrBot Native Dashboard Plugin Page bridge (`window.AstrBotPluginView || window.AstrBotPluginPage`)
