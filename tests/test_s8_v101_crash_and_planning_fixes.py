@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import re
 import shutil
@@ -12,6 +11,8 @@ from pathlib import Path
 import pytest
 
 import main as plugin_main
+import agent_lab.bridge as bridge_mod
+import agent_lab.engine as engine_mod
 from agent_lab.bridge import OperationBlocked
 from agent_lab.context_engine import prepare_wake_message
 from agent_lab.engine import TaskEngine
@@ -406,7 +407,28 @@ def test_start_task_scope_roots_zero_trust_and_submit_plan_pending_roots(lab_env
     assert web["task"]["brief"] == "web brief"
 
 
-def test_unknown_profile_id_no_silent_escalation(lab_env, monkeypatch, caplog):
+def _make_capture_logger(records: list[tuple[str, str]]):
+    class _CaptureLogger:
+        def _record(self, level: str, msg: object, *args: object, **_kwargs: object) -> None:
+            formatted = str(msg) % args if args else str(msg)
+            records.append((level, formatted))
+
+        def debug(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._record("DEBUG", msg, *args, **kwargs)
+
+        def info(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._record("INFO", msg, *args, **kwargs)
+
+        def warning(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._record("WARNING", msg, *args, **kwargs)
+
+        def error(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._record("ERROR", msg, *args, **kwargs)
+
+    return _CaptureLogger()
+
+
+def test_unknown_profile_id_no_silent_escalation(lab_env, monkeypatch):
     store, engine = lab_env.store, lab_env.engine
     full = store.get_profile("full_autonomous")
     full.is_default = True
@@ -438,10 +460,11 @@ def test_unknown_profile_id_no_silent_escalation(lab_env, monkeypatch, caplog):
     asyncio.run(bad_web_start())
     assert len(store.list_tasks()) == before
     stale = store.save_project({"title": "stale project", "profile_id": "removed-profile", "execution_settings": {"mode": "standard"}})
-    with caplog.at_level(logging.WARNING, logger="astrbot_plugin_agent_lab.engine"):
-        fallback = asyncio.run(engine.start_task("test:FriendMessage:stale", "legacy fallback", project_id=stale.project_id))
+    warn_records: list[tuple[str, str]] = []
+    monkeypatch.setattr(engine_mod, "logger", _make_capture_logger(warn_records))
+    fallback = asyncio.run(engine.start_task("test:FriendMessage:stale", "legacy fallback", project_id=stale.project_id))
     assert fallback.profile_id == "full_autonomous" and fallback.execution_settings.mode == "standard"
-    assert any("removed-profile" in record.message and "full" in record.message for record in caplog.records)
+    assert any(level == "WARNING" and "removed-profile" in text and "full" in text for level, text in warn_records)
 
 
 def test_store_read_json_handles_utf8_bom(lab_env):
@@ -465,7 +488,7 @@ def test_store_read_json_handles_utf8_bom(lab_env):
     assert not summary.read_bytes().startswith(bom)
 
 
-def test_recover_on_startup_reconciles_usage_and_send_dm_logs_warning(lab_env, monkeypatch, caplog):
+def test_recover_on_startup_reconciles_usage_and_send_dm_logs_warning(lab_env, monkeypatch):
     store, engine = lab_env.store, lab_env.engine
     task = asyncio.run(engine.start_task("test:FriendMessage:crash", "recover usage"))
     for prompt, completion in ((5000, 980), (6000, 449)):
@@ -532,15 +555,15 @@ def test_recover_on_startup_reconciles_usage_and_send_dm_logs_warning(lab_env, m
         return False
 
     for sender, cause in ((raising_send, "delivery transport unavailable"), (falsy_send, "returned=False")):
-        caplog.clear()
+        warn_records: list[tuple[str, str]] = []
+        monkeypatch.setattr(bridge_mod, "logger", _make_capture_logger(warn_records))
         monkeypatch.setattr(lab_env.ctx, "send_message", sender)
-        with caplog.at_level(logging.WARNING, logger="astrbot_plugin_agent_lab.bridge"):
-            result = asyncio.run(restarted.bridge.send_dm(task.umo, "notification", task_id=task.task_id, kind="status", force=True))
+        result = asyncio.run(restarted.bridge.send_dm(task.umo, "notification", task_id=task.task_id, kind="status", force=True))
         assert result["delivery"] == "unconfirmed"
-        records = [r for r in caplog.records if r.name == "astrbot_plugin_agent_lab.bridge" and r.levelno == logging.WARNING]
+        records = [text for level, text in warn_records if level == "WARNING"]
         assert len(records) == 1
         for value in (task.umo, task.task_id, "kind=status", cause):
-            assert value in records[0].message
+            assert value in records[0]
 
 
 def test_real_rg_grep_never_exposes_sensitive_files(lab_env):

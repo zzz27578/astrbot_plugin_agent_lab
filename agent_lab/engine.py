@@ -1,4 +1,4 @@
-"""Core TaskEngine orchestration for Agent Lab v1.2.0.
+"""Core TaskEngine orchestration for Agent Lab v1.2.1.
 
 Implements:
 - Two-Phase Lifecycle (planning with read-only tools -> grounded plan -> executing)
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
-import logging
 import os
 import time
 from typing import Any
@@ -37,7 +36,7 @@ from .models import (
 from .permissions import call_signature
 from .store import AgentLabStore
 
-logger = logging.getLogger("astrbot_plugin_agent_lab.engine")
+from astrbot.api import logger
 
 
 def _parse_iso_ts(iso_str: str) -> float:

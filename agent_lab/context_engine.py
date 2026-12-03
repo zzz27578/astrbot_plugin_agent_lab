@@ -1,4 +1,4 @@
-"""Context engine for Agent Lab v1.2.0.
+"""Context engine for Agent Lab v1.2.1.
 
 Core design guarantees:
 1. 100% prefix cache stability: immutable static system prompt only; all mutable
@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import logging
 import os
 import re
 from pathlib import Path
@@ -28,7 +27,7 @@ try:
 except Exception:  # pragma: no cover - optional outside AstrBot runtime
     AstrMessage = None  # type: ignore[assignment,misc]
 
-logger = logging.getLogger("astrbot_plugin_agent_lab.context_engine")
+from astrbot.api import logger
 
 WAKE_PREFIX = "[Agent Lab 任务输入"
 MINIMAL_WAKE_PREFIX = "[继续]"

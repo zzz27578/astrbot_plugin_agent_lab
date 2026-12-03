@@ -1,4 +1,4 @@
-"""Unified WebUI Backend & Standalone Quart Server for Agent Lab v1.2.0.
+"""Unified WebUI Backend & Standalone Quart Server for Agent Lab v1.2.1.
 
 Provides:
 - `@admin_api` auth guard supporting both AstrBot Dashboard mode (`g.username` /
@@ -18,7 +18,6 @@ import functools
 import hmac
 import inspect
 import json
-import logging
 import mimetypes
 import os
 import re
@@ -51,7 +50,7 @@ from .models import (
 from .permissions import CODE_TOOLS, CONTROL_TOOL_NAMES, DAILY_TOOL_NAMES, READ_TOOLS, WRITE_TOOLS
 from .store import AgentLabStore
 
-logger = logging.getLogger("astrbot_plugin_agent_lab.webui")
+from astrbot.api import logger
 
 try:
     from quart import Quart, g, has_request_context, request
@@ -720,7 +719,7 @@ def admin_api(func: Callable[..., Any]) -> Callable[..., Any]:
 class WebUIController:
     """Unified business logic controller for AstrBot Dashboard & Standalone Quart WebUI."""
 
-    VERSION = "1.2.0"
+    VERSION = "1.2.1"
 
     def __init__(
         self,
@@ -1987,9 +1986,9 @@ class StandaloneWebUIServer:
             fallback = (
                 "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
                 "<meta name='agent-lab-api-base' content='/api' />"
-                "<title>Agent Lab v1.2.0</title></head>"
+                "<title>Agent Lab v1.2.1</title></head>"
                 "<body style='font-family:sans-serif;padding:2rem;'>"
-                "<h2>Agent Lab v1.2.0 WebUI 后端已就绪</h2>"
+                "<h2>Agent Lab v1.2.1 WebUI 后端已就绪</h2>"
                 "<p>未找到前端静态文件 <code>pages/agent-lab/index.html</code>。</p>"
                 "<p>API 健康检查：<a href='/api/health'>/api/health</a> · "
                 "状态接口：<a href='/api/state'>/api/state</a></p>"

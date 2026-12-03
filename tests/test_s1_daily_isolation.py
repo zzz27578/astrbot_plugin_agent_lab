@@ -174,10 +174,27 @@ def test_adversarial_plugin_terminate_closes_engine_cleanly(tmp_path: Path, monk
 
 
 def test_adversarial_initialize_with_interrupted_task_logs_without_typeerror(
-    tmp_path: Path, monkeypatch, caplog
+    tmp_path: Path, monkeypatch
 ):
     """initialize() when recover_on_startup recovers a task must not crash on %d formatting a dict."""
-    import logging
+    records: list[tuple[str, str]] = []
+
+    class _CaptureLogger:
+        def _record(self, level: str, msg: object, *args: object, **_kwargs: object) -> None:
+            formatted = str(msg) % args if args else str(msg)
+            records.append((level, formatted))
+
+        def debug(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._record("DEBUG", msg, *args, **kwargs)
+
+        def info(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._record("INFO", msg, *args, **kwargs)
+
+        def warning(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._record("WARNING", msg, *args, **kwargs)
+
+        def error(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._record("ERROR", msg, *args, **kwargs)
 
     plugin, _ctx, _ = _build_plugin(tmp_path, monkeypatch)
     # Create an interrupted running task before initialize()
@@ -185,11 +202,9 @@ def test_adversarial_initialize_with_interrupted_task_logs_without_typeerror(
 
     # Now simulate restart -> initialize() calls recover_on_startup() with INFO logging enabled
     plugin2, _ctx2, _ = _build_plugin(tmp_path, monkeypatch)
-    with caplog.at_level(logging.INFO, logger="astrbot_plugin_agent_lab"):
-        asyncio.run(plugin2.initialize())
-    for rec in caplog.records:
-        # Formatting log record as production AstrBot handler does
-        rec.getMessage()
+    monkeypatch.setattr(plugin_main, "logger", _CaptureLogger())
+    asyncio.run(plugin2.initialize())
+    assert any(level == "INFO" and "recovered 1 interrupted task(s)" in text for level, text in records)
 
 
 def test_adversarial_control_tool_pause_action_wiring(tmp_path: Path, monkeypatch):

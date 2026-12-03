@@ -1,4 +1,4 @@
-"""Single-Source-of-Truth storage for Agent Lab v1.2.0.
+"""Single-Source-of-Truth storage for Agent Lab v1.2.1.
 
 Key guarantees:
 1. Compact meta.json (<5KB) + O(1) append-only events.jsonl (journal/messages/usage/logs).

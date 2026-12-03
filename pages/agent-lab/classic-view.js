@@ -1,5 +1,5 @@
 /**
- * Unified Cold-Minimalist Classic WebUI for Agent Lab v1.2.0.
+ * Unified Cold-Minimalist Classic WebUI for Agent Lab v1.2.1.
  * Pure vanilla ES module with AbortController cleanup, XSS-safe esc(),
  * zero native dialogs, and 100% API alignment with WebUIController.
  */
@@ -14,8 +14,8 @@ import {
   statusLabel,
   taskPendingInfo,
   waitReasonLabel,
-} from "./store.js?v=1.2.0";
-import { requestResize } from "./api.js?v=1.2.0";
+} from "./store.js?v=1.2.1";
+import { requestResize } from "./api.js?v=1.2.1";
 
 const NAV_ITEMS = [
   { id: "projects", label: "项目与任务" },

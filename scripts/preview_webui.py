@@ -19,11 +19,56 @@ import asyncio
 import json
 import shutil
 import sys
+import types
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
+
+
+def _ensure_preview_astrbot_api() -> None:
+    """Provide a minimal `astrbot.api.logger` shim when previewing without AstrBot."""
+    try:
+        from astrbot.api import logger as _  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    class _PreviewLogger:
+        def _emit(self, level: str, msg: object, *args: object, **_kwargs: object) -> None:
+            text = str(msg)
+            if args:
+                try:
+                    text = text % args
+                except Exception:
+                    text = f"{text} {args!r}"
+            sys.stderr.write(f"[{level}] {text}\n")
+
+        def debug(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("DEBUG", msg, *args, **kwargs)
+
+        def info(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("INFO", msg, *args, **kwargs)
+
+        def warning(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("WARNING", msg, *args, **kwargs)
+
+        def error(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("ERROR", msg, *args, **kwargs)
+
+        def exception(self, msg: object, *args: object, **kwargs: object) -> None:
+            self._emit("ERROR", msg, *args, **kwargs)
+
+    astrbot_pkg = sys.modules.setdefault("astrbot", types.ModuleType("astrbot"))
+    api_mod = sys.modules.setdefault("astrbot.api", types.ModuleType("astrbot.api"))
+    if not hasattr(api_mod, "logger"):
+        api_mod.logger = _PreviewLogger()
+    if not hasattr(astrbot_pkg, "api"):
+        astrbot_pkg.api = api_mod
+
+
+_ensure_preview_astrbot_api()
 
 from agent_lab.engine import TaskEngine
 from agent_lab.models import (

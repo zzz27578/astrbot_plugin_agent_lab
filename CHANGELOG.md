@@ -5,6 +5,14 @@ All notable changes to **Agent Lab** (`astrbot_plugin_agent_lab`) will be docume
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-04
+
+### Fixed
+- **AstrBot Marketplace Logging Compliance**:
+  - Replaced all Python stdlib `import logging` + `logging.getLogger(...)` usage in `main.py`, `agent_lab/bridge.py`, `agent_lab/engine.py`, `agent_lab/context_engine.py`, and `agent_lab/webui_api.py` with `from astrbot.api import logger`, aligning with AstrBot's plugin marketplace guidelines and per-plugin log level routing.
+  - Added a minimal stdlib-free `astrbot.api.logger` fallback shim in `scripts/preview_webui.py` to keep zero-AstrBot local WebUI preview working.
+  - Updated logging assertions in `tests/test_s1_daily_isolation.py` and `tests/test_s8_v101_crash_and_planning_fixes.py` to capture module `logger` calls directly instead of relying on `logging`/`caplog`.
+
 ## [1.2.0] - 2026-12-02
 
 ### Changed

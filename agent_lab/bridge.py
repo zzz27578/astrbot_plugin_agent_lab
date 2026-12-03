@@ -1,4 +1,4 @@
-"""AstrBot bridge for Agent Lab v1.2.0.
+"""AstrBot bridge for Agent Lab v1.2.1.
 
 Handles:
 - Isolated per-task toolset construction (never mutating global ToolManager tools)
@@ -14,7 +14,6 @@ import base64
 import copy
 import inspect
 import json
-import logging
 import os
 import re
 import shlex
@@ -60,7 +59,7 @@ from .permissions import (
 )
 
 
-logger = logging.getLogger("astrbot_plugin_agent_lab.bridge")
+from astrbot.api import logger
 
 
 class ExecutionStopped(RuntimeError):

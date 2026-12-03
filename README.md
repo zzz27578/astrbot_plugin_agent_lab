@@ -1,4 +1,4 @@
-# AstrBot Plugin: Agent Lab (`v1.2.0`)
+# AstrBot Plugin: Agent Lab (`v1.2.1`)
 
 **Agent Lab** 是面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（`>= 4.30.0`）打造的**隐藏式隔离长任务工具箱**插件。它将日常闲聊与复杂多步工程任务彻底解耦：日常对话几乎零上下文负担，一旦触发复杂长任务，即在独立隔离会话与项目空间内完成自主探索、计划审批、安全执行、进度播报与成果验收交付。
 
@@ -6,9 +6,9 @@
 
 ## 一、核心功能与解决的问题
 
-在直接通过聊天机器人执行长周期、多步骤任务（如代码重构、日志排查、批量文件处理、项目调研）时，传统 Agent 插件普遍面临五大痛点，Agent Lab `v1.2.0` 针对性地给出了工程级解决方案：
+在直接通过聊天机器人执行长周期、多步骤任务（如代码重构、日志排查、批量文件处理、项目调研）时，传统 Agent 插件普遍面临五大痛点，Agent Lab `v1.2.1` 针对性地给出了工程级解决方案：
 
-| 常见痛点 | Agent Lab `v1.2.0` 的解法 |
+| 常见痛点 | Agent Lab `v1.2.1` 的解法 |
 |---|---|
 | **日常聊天上下文注水与人设稀释** | 采用**隐藏式工具箱（渐进式披露）**：空闲态仅暴露 1 个极简立项工具 + 约 50 字提示，绝不向 AstrBot 全局 `SkillManager` 注入技能；有活跃任务时动态浮现控制工具，任务结束即刻收回。后台默认开启 `core_tools_only` 削减无关工具 Schema，同时保留来源 Bot 完整原人设（锁定在静态缓存前缀中）确保一致干活。 |
 | **长任务上下文暴涨与 Prompt Cache 击穿** | **静态前缀锁死 + 单快照增量唤醒 + 先归档后压缩**：`system_prompt` 仅保留静态人设与精简核心协议；可变项目摘要与状态通过单快照 `last_wake_snapshot.json`（`full` / `delta` / `minimal` 三态）放入用户消息并自动省略零值/冗余字段；小输出（`< 1024 B`）免落盘，超大输出入站一次性截断（默认 12 KiB 并附磁盘指针），大文件读取自动降级为前 150 行分段引导；结合 `min_handoff_ratio` 保护 KV Cache，达到水位（默认 55%）时先完整归档再压缩。 |
@@ -149,6 +149,7 @@ python -m pytest -v tests
 
 ## 九、版本说明与开源协议
 
+- **v1.2.1**（2026-12-04）：遵循 AstrBot 插件商店上架规范，将全仓日志统一切换为 `from astrbot.api import logger`（移除内置 `logging` 模块导入），同时保持本地独立 WebUI 预览兼容并更新日志单测；详见 [`CHANGELOG.md`](CHANGELOG.md)。
 - **v1.2.0**（2026-12-02）：纯净适配 AstrBot `4.30.0`（迁移至 `astrbot.core.astr_agent_runtime.*` 运行时与工具路径、对齐 `_get_runtime_computer_tools` 新签名与角色化本地权限策略、移除已弃用的 `@register` 装饰器、完善 `metadata.yaml` 4.30 规范字段）；详见 [`CHANGELOG.md`](CHANGELOG.md)。
 - **v1.1.1**（2026-12-02）：紧急移除背离「原 Bot 一致性干活」初衷的 `compact_persona`（300 字硬截断精简人设）前后端功能与开关，后台隔离任务默认完整保留来源 Bot 人设（依托静态前缀缓存低成本复用），并将「无人设纯执行 + 主 Bot 转述」方案纳入 `v2.0.0` 双层主从协作路线图；详见 [`CHANGELOG.md`](CHANGELOG.md)。
 - **v1.1.0**（2026-12-01）：工作区优先与路径去重、Token/缓存命中与工具调用精确统计、上下文体积与单快照增量唤醒精简、三档审批策略（`lightweight` / `standard` / `strict`）与 `tool_batch` 批量审批、WebUI 任务/项目删除与提示词预览，并移除过度防御的刚性核验与冗余落盘；详见 [`CHANGELOG.md`](CHANGELOG.md)。

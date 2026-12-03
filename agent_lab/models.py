@@ -1,4 +1,4 @@
-"""Core data models for Agent Lab v1.2.0.
+"""Core data models for Agent Lab v1.2.1.
 
 Single Source of Truth:
 - No canvas nodes/edges, no workflow_data triplication, no dead legacy fields.
